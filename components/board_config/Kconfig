@@ -38,12 +38,12 @@ menu "Aether01 board configuration"
         range 1 100
 
     config AETHER_POWER_ALDO2_MV
-        int "ALDO2 sensor rail voltage (mV)"
+        int "ALDO2 compatibility rail voltage (mV)"
         default 3300
         range 3300 3300
         help
-            Sensor I/O shares the 3.3 V system I2C bus with the PMIC.
-            ALDO2 remains enabled even when sensor sampling is disabled.
+            The existing PMIC profile keeps ALDO2 enabled at 3.3 V.
+            On AC101S the RTC LDO supplies the sensors through VCC_RTC/SS_VDD.
 
     config AETHER_POWER_ALDO4_MV
         int "ALDO4 AC101S rail voltage (mV)"
@@ -86,7 +86,7 @@ menu "Aether01 board configuration"
         bool "Initialize IMU, pressure sensor and RTC"
         default y
         help
-            Controls sensor initialization and sampling, not the ALDO2 supply.
-            ALDO2 stays on to maintain the shared system I2C bus.
+            Controls initialization and sampling. AC101S sensors remain
+            supplied by the RTC LDO through VCC_RTC/SS_VDD.
 
 endmenu

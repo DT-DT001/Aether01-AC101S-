@@ -130,9 +130,8 @@ static void tg29_log_diagnostics_locked(tg29_handle_t handle, const char *phase)
     }
 }
 
-/* The sensors on ALDO2 share the PMIC's I2C wires. Preserve that rail even on
- * errors: removing its supply can clamp the bus and prevent recovery. Never
- * turn an unknown-voltage ALDO2 on as part of failure cleanup. */
+/* Preserve the existing ALDO2 enable state for compatibility during cleanup.
+ * Leave the LDO0 enable register untouched when its state cannot be read. */
 static esp_err_t tg29_disable_optional_rails_locked(tg29_handle_t handle)
 {
     esp_err_t first_error = tg29_write_checked(handle, TG29_REG_DCDC_ENABLE,
@@ -143,7 +142,7 @@ static esp_err_t tg29_disable_optional_rails_locked(tg29_handle_t handle)
         err = tg29_write_checked(handle, TG29_REG_LDO_ENABLE_0,
                                   ldo0 & TG29_ALDO2_ENABLE_BIT, 0xFF);
     } else {
-        ESP_LOGE(TAG, "cannot read ALDO2 state; skipping LDO0 shutdown to preserve shared I2C supply");
+        ESP_LOGE(TAG, "cannot read ALDO2 state; leaving LDO0 unchanged");
     }
     if (err != ESP_OK && first_error == ESP_OK) first_error = err;
     err = tg29_write_checked(handle, TG29_REG_LDO_ENABLE_1, 0, 0x1F);
@@ -262,7 +261,7 @@ static esp_err_t set_ldo_voltage_locked(tg29_handle_t handle, tg29_rail_t rail, 
                         ESP_ERR_NOT_SUPPORTED, TAG,
                         "only ALDO/BLDO/CLDO support this voltage encoding");
     ESP_RETURN_ON_FALSE(rail != TG29_RAIL_ALDO2 || millivolts == 3300,
-                        ESP_ERR_INVALID_ARG, TAG, "ALDO2 shared I2C supply must remain at 3300 mV");
+                        ESP_ERR_INVALID_ARG, TAG, "ALDO2 policy requires 3300 mV");
     ESP_RETURN_ON_FALSE(millivolts >= 500 && millivolts <= 3500 &&
                         ((millivolts - 500) % 100) == 0,
                         ESP_ERR_INVALID_ARG, TAG, "LDO voltage must be 500..3500 mV in 100 mV steps");
@@ -282,13 +281,13 @@ static esp_err_t set_rail_enabled_locked(tg29_handle_t handle, tg29_rail_t rail,
     ESP_RETURN_ON_FALSE(!(rail == TG29_RAIL_DCDC2 && !enabled), ESP_ERR_INVALID_ARG, TAG,
                         "DCDC2 powers the MCU and cannot be disabled at runtime");
     ESP_RETURN_ON_FALSE(!(rail == TG29_RAIL_ALDO2 && !enabled), ESP_ERR_INVALID_ARG, TAG,
-                        "ALDO2 powers shared I2C sensors and cannot be disabled at runtime");
+                        "ALDO2 policy requires this rail to stay enabled at runtime");
     if (rail == TG29_RAIL_ALDO2) {
         uint8_t voltage = 0;
         ESP_RETURN_ON_ERROR(tg29_read_reg(handle, TG29_REG_ALDO2_VOLTAGE, &voltage),
-                            TAG, "read shared I2C supply voltage");
+                            TAG, "read ALDO2 voltage");
         ESP_RETURN_ON_FALSE((voltage & 0x1F) == TG29_ALDO2_3300MV_CODE,
-                            ESP_ERR_INVALID_STATE, TAG, "verify ALDO2 3300 mV before enabling shared I2C supply");
+                            ESP_ERR_INVALID_STATE, TAG, "verify ALDO2 3300 mV before enabling it");
     }
 
     rail_reg_map_t map;
@@ -332,7 +331,7 @@ static esp_err_t apply_power_profile_locked(tg29_handle_t handle, const tg29_pow
 {
     ESP_RETURN_ON_FALSE(handle && profile, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
     ESP_RETURN_ON_FALSE(profile->enable_sensor_rail && profile->aldo2_mv == 3300,
-                        ESP_ERR_INVALID_ARG, TAG, "board requires ALDO2 shared I2C supply enabled at 3300 mV");
+                        ESP_ERR_INVALID_ARG, TAG, "PMIC profile requires ALDO2 enabled at 3300 mV");
 
     /* Reject a bad profile before changing any rail; otherwise a later invalid
      * voltage could leave earlier rails partially reprogrammed. */
@@ -344,8 +343,7 @@ static esp_err_t apply_power_profile_locked(tg29_handle_t handle, const tg29_pow
                              ESP_ERR_INVALID_ARG, TAG, "invalid profile voltage");
     }
 
-    /* Configure the shared-bus sensor supply first. Unlike other peripheral
-     * loads, ALDO2 must stay on while communicating with this PMIC. */
+    /* Apply the ALDO2 compatibility setting before changing optional rails. */
     esp_err_t err = set_ldo_voltage_locked(handle, TG29_RAIL_ALDO2, profile->aldo2_mv);
     if (err != ESP_OK) goto failed;
     err = set_rail_enabled_locked(handle, TG29_RAIL_ALDO2, true);

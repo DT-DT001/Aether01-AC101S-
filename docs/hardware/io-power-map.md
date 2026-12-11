@@ -62,32 +62,28 @@ QSPI remains 40MHz. A 480×480 RGB565 pixel payload alone requires at least 23.0
 | Rail / net | Voltage | Load | Boot policy |
 |---|---:|---|---|
 | DCDC2 / ESP_3V3 | 3.3 V | ESP32-S31 | Default-on; verified by the driver and cannot be disabled through its API |
-| ALDO2 | 3.3 V | QMI8658A, DPS368 | Kept on while running, including initialization/error cleanup and disabled sensor sampling, to maintain the shared I2C bus |
+| ALDO2 | 3.3 V | Separate from the AC101S sensor supply | Kept enabled by the existing PMIC compatibility policy while running |
 | ALDO4 / CODEC_3V3 | 3.3 V | AC101S | On when audio is enabled |
 | CLDO1 / TP_VCC | 3.3 V | CST9220 | On with touch; module absolute maximum is 3.6 V |
 | CLDO3 / LCD_VCC | 3.3 V | CO5300AF logic | On with display; module range is 2.5–3.6 V |
 | BLDO1 / VDD_SD | 3.3 V | microSD | Off by default and controlled on demand |
 | VSYS / LCD_VBAT | battery/system input | AMOLED VBAT | Not LDO-switched; module range is 3.45–5.0 V |
 | VSYS / PA_PVDD | battery/system input | Audio amplifier | Directly supplied; GPIO42 keeps the amplifier shut down until audio starts |
-| VCC_RTC | separate schematic net | PCF85063 | Not modified by the current TG29 policy |
+| TG29 VRTC / VCC_RTC / SS_VDD | 3.0 V nominal | PCF85063, IMU, pressure sensor | RTC LDO remains powered after PMIC shutdown |
 | DCDC1, DCDC3 | — | unused | Off |
 | ALDO1, ALDO3 | — | unused | Off |
 | BLDO2–4 | — | unused | Off |
 | CLDO2, CLDO4, CPUSLDO | — | unused | Off |
 
-## RTC timed power-on path
+The AC101S schematic shows TG29 VRTC on sheet 1 and its `VCC_RTC` connection to `SS_VDD` on sheet 5. The IMU and pressure sensor each use `SS_VDD` for VDD and VDDIO. System I²C pull-ups R1 and R2 use `ESP_3V3`. [AC101S schematic files](https://github.com/DT-DT001/Aether01-Hardware-AC101S#设计文件)
 
-| System state | DCDC2 / ESP_3V3 | MCU state | PCF85063 interrupt destination | TG29 interrupt destination |
-|---|---|---|---|---|
-| Running | On, 3.3 V | Powered | MCU GPIO4 | MCU GPIO5 |
-| Ultra-low-power shutdown | Off | MCU and GPIO4/5 unpowered | Hardware-routed to the TG29 wake/interrupt path | MCU-side output is unavailable; TG29 internally receives the RTC wake event |
-| After RTC alarm | TG29 restores DCDC2 | MCU cold-boots | Firmware reads and clears the RTC alarm state after boot | GPIO5 resumes as the independent TG29-to-MCU interrupt |
+## Shutdown and RTC interrupt routing
 
-This is not an ESP32-S31 deep-sleep GPIO wake. The power-on chain is `PCF85063 → board routing → TG29 → DCDC2/ESP_3V3 → ESP32-S31 cold boot`. While running, PCF85063 and TG29 use separate GPIO4 and GPIO5 inputs, so their sources are not multiplexed on one MCU pin.
+While the system runs, PCF85063 and TG29 interrupt signals use separate MCU inputs, GPIO4 and GPIO5. When DCDC2 turns off, the board routes the RTC interrupt to TG29 IRQ. This provides a hardware path for cold boot if TG29 is configured to power on from IRQ. Programming, handling and clearing a PCF85063 alarm for cold boot remain open firmware acceptance items. [Device acceptance](../development/acceptance.zh_CN.md)
 
-Software shutdown verifies sensor sleep and disables USB output. It then attempts to drive PA_CTRL low, park touch, and put the display to sleep before asserting reset and disabling AVDD_EN. The display VBAT and amplifier PVDD are both tied to VSYS, which USB can continue supplying. TG29 REG27[0] shuts down the regulated outputs, retaining the RTCLDO used by the RTC. ALDO2 stays powered until that command so the sensors cannot clamp the shared system I²C bus. A peripheral preparation error still permits TG29 shutdown. If the TG29 command fails, firmware restores the display and touch.
+Software shutdown verifies IMU power-down and pressure-sensor standby by register readback and disables USB output. It then attempts to drive PA_CTRL low, park touch, and put the display to sleep before asserting reset and disabling AVDD_EN. The display VBAT and amplifier PVDD are both tied to VSYS, which USB can continue supplying. TG29 REG27[0] shuts down the main rails and retains the RTC LDO, so the RTC and both sensors remain powered. A peripheral preparation error can still permit TG29 shutdown. If the TG29 command fails, firmware restores the display and touch.
 
-Verify battery-only and USB-connected shutdown separately. Measure battery current and the DCDC2, ALDO2, ALDO4, CLDO1, CLDO3 and VSYS voltages after shutdown, then confirm cold boots via the power key and RTC alarm. Firmware acknowledgments and register readbacks do not establish physical rail voltages.
+Verify battery-only and USB-connected shutdown separately. With battery-only input, measure battery current, DCDC2/ESP_3V3, VSYS, and the retained VCC_RTC/SS_VDD net. Measure SDA and SCL if investigating leakage between the retained and switched domains. Verify a cold boot from the power key. Register readback verifies the requested mode. A meter verifies physical rail voltages and current.
 
 ## I2C addresses
 
@@ -99,7 +95,7 @@ The three buses use three explicitly selected hardware controllers; no controlle
 | Audio control bus | `I2C_NUM_0` (HP) | SDA GPIO43, SCL GPIO44 | AC101S |
 | Touch control bus | `I2C_NUM_1` (HP) | SDA GPIO19, SCL GPIO18 | CST9220 |
 
-The system bus uses the ESP32-S31 dedicated LP I2C controller, not a third HP I2C controller. The BSP selects `LP_I2C_SCLK_DEFAULT`; all three buses rely on their schematic external pull-ups and leave internal pull-ups disabled.
+The system bus uses the ESP32-S31 dedicated LP I2C controller. The BSP selects `LP_I2C_SCLK_DEFAULT`. All three buses use their schematic external pull-ups. The BSP leaves the MCU's internal pull-ups disabled.
 
 | Bus | Device | 7-bit address |
 |---|---|---:|
@@ -110,5 +106,5 @@ The system bus uses the ESP32-S31 dedicated LP I2C controller, not a third HP I2
 | AUDIO_I2C (GPIO43/44) | AC101S | `0x33` (DEVID grounded, schematic write byte `0x66`) |
 | TP_I2C (SDA GPIO19 / SCL GPIO18) | CST9220 | `0x5A` |
 
-Confirm USB_SEL polarity, AMOLED orientation and color order, and whether touch/audio domains should remain continuously enabled. ALDO2 is retained at 3.3 V for shared-bus sensor I/O; its factory-default power state still needs hardware confirmation.
+Confirm USB_SEL polarity, AMOLED orientation and color order, and whether touch/audio domains should remain continuously enabled.
 

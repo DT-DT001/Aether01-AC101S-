@@ -37,12 +37,12 @@ typedef enum {
 } tg29_rail_t;
 
 typedef struct {
-    uint16_t aldo2_mv; /* Board shared I2C supply: must be 3300 mV. */
+    uint16_t aldo2_mv; /* Compatibility policy requires 3300 mV. */
     uint16_t aldo4_mv;
     uint16_t bldo1_mv;
     uint16_t cldo1_mv;
     uint16_t cldo3_mv;
-    bool enable_sensor_rail; /* Must be true: attached sensor I/O shares PMIC I2C. */
+    bool enable_sensor_rail; /* Legacy ALDO2 policy flag. The profile requires true. */
     bool enable_codec_rail;
     bool enable_sd_rail;
     bool enable_touch_rail;
@@ -288,7 +288,7 @@ esp_err_t tg29_apply_power_profile(tg29_handle_t handle, const tg29_power_profil
 esp_err_t tg29_set_rail_enabled(tg29_handle_t handle, tg29_rail_t rail, bool enabled);
 
 /** Configure and verify an ALDO/BLDO/CLDO rail in 100 mV steps from 0.5 V
- * to 3.5 V. ALDO2 is fixed at 3.3 V on this board. DCDC and CPUSLDO use different
+ * to 3.5 V. The PMIC policy requires 3.3 V on ALDO2. DCDC and CPUSLDO use different
  * encodings and are rejected. */
 esp_err_t tg29_set_ldo_voltage(tg29_handle_t handle, tg29_rail_t rail, uint16_t millivolts);
 

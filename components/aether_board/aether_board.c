@@ -284,8 +284,8 @@ esp_err_t aether_board_init_display(aether_board_t *board)
         .bldo1_mv = CONFIG_AETHER_POWER_BLDO1_MV,
         .cldo1_mv = CONFIG_AETHER_POWER_CLDO1_MV,
         .cldo3_mv = CONFIG_AETHER_POWER_CLDO3_MV,
-        /* Sensor I/O remains on the PMIC's system I2C bus even when sampling
-         * is disabled. Keep ALDO2 powered so those pins cannot clamp the bus. */
+        /* Retain the existing ALDO2 compatibility policy. On AC101S the
+         * sensors are supplied by the RTC LDO through VCC_RTC/SS_VDD. */
         .enable_sensor_rail = true,
         .enable_codec_rail = CONFIG_AETHER_ENABLE_AUDIO,
         .enable_sd_rail = false,

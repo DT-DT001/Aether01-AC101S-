@@ -1339,7 +1339,7 @@ int main(void)
     assert(!pmic->mutex->depth);
     puts("PASS board voltage encoding/readback, safe baseline and rail masks");
 
-    /* Optional loads may be off, but the shared sensor I/O supply stays on. */
+    /* Optional loads may be off while the ALDO2 compatibility rail stays on. */
     reset_chip();
     profile = board_profile();
     profile.enable_codec_rail = false;
