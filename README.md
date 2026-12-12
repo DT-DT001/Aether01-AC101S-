@@ -4,6 +4,27 @@
 
 [下载 AC101S 固件](https://github.com/DT-DT001/Aether01-AC101S-/releases/latest) · [硬件设计文件](https://github.com/DT-DT001/Aether01-Hardware-AC101S) · [引脚与电源域](docs/hardware/io-power-map.zh_CN.md) · [English](README.en.md)
 
+## 产品动画
+
+<table>
+<tr>
+<th width="50%">整机外观 · 11 秒</th>
+<th width="50%">机身细节与内部结构 · 21 秒</th>
+</tr>
+<tr>
+<td>
+
+https://github.com/user-attachments/assets/1e6ff978-d480-4f49-959e-68ba20aeaecd
+
+</td>
+<td>
+
+https://github.com/user-attachments/assets/527b8997-69ee-4e62-8166-4ab035253243
+
+</td>
+</tr>
+</table>
+
 ## 界面预览
 
 ![以太01的桌面和应用列表](docs/images/01-desktop-drawer.png)

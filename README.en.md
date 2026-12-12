@@ -4,6 +4,27 @@ This standalone firmware demo targets the AC101S edition of Aether01, a handheld
 
 [Download firmware](https://github.com/DT-DT001/Aether01-AC101S-/releases/latest) · [中文说明](README.md) · [AC101S hardware](https://github.com/DT-DT001/Aether01-Hardware-AC101S) · [I/O and power map](docs/hardware/io-power-map.md)
 
+## Product animations
+
+<table>
+<tr>
+<th width="50%">Exterior design · 11 s</th>
+<th width="50%">Details and exploded view · 21 s</th>
+</tr>
+<tr>
+<td>
+
+https://github.com/user-attachments/assets/1e6ff978-d480-4f49-959e-68ba20aeaecd
+
+</td>
+<td>
+
+https://github.com/user-attachments/assets/527b8997-69ee-4e62-8166-4ab035253243
+
+</td>
+</tr>
+</table>
+
 ## Interface previews
 
 ![Aether01 desktop and app drawer](docs/images/01-desktop-drawer.png)
