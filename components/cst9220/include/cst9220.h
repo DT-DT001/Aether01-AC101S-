@@ -18,6 +18,11 @@ esp_err_t cst9220_new(i2c_master_bus_handle_t bus,
                       const esp_lcd_touch_config_t *config,
                       esp_lcd_touch_handle_t *out_touch);
 
+/** Same as cst9220_new when the board already drives the reset pin. */
+esp_err_t cst9220_new_with_reset_output(i2c_master_bus_handle_t bus,
+                                       const esp_lcd_touch_config_t *config,
+                                       esp_lcd_touch_handle_t *out_touch);
+
 /** Sequence of the latest well-formed physical report, including release.
  * ACK echoes, markerless polls, and malformed/read-failed reports cannot
  * advance it. Zero means no valid report yet or a non-CST9220 handle.

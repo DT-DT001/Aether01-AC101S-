@@ -51,6 +51,7 @@ typedef struct {
     gpio_num_t din;  /**< ESP32-S31 RX input from AC101S SDOUT. */
     gpio_num_t pa_enable;
     uint32_t sample_rate_hz;
+    bool pa_output_ready; /**< Board already owns the PA output and holds it low. */
 } ac101s_audio_config_t;
 
 /** Prepare the I2S and AC101S interfaces. The PA remains disabled. */

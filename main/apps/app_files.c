@@ -111,17 +111,26 @@ static void files_unavailable(app_ui_t *ui, files_page_t *page)
     else app_ui_label_text(page->info,"TF 卡正在准备；可点刷新重试");
 }
 
-static const lv_image_dsc_t *file_icon(const app_io_entry_t *entry)
+typedef struct {
+    const void *icon;
+    void (*open)(app_ui_t *, const char *);
+} file_handler_t;
+
+/* Keep the row icon and the action in sync, including files reached by search. */
+static file_handler_t file_handler(const app_io_entry_t *entry)
 {
     const char *ext = strrchr(entry->path, '.');
-    if (entry->directory) return &icon_files;
+    if (entry->directory) return (file_handler_t){&icon_files, NULL};
     if (ext && (!strcasecmp(ext, ".mp3") || !strcasecmp(ext, ".m4a") || !strcasecmp(ext, ".wav")))
-        return &icon_music;
-    if (ext && !strcasecmp(ext, ".txt")) return &icon_reader;
-    if (ext && !strcasecmp(ext, ".nes")) return &icon_nes;
+        return (file_handler_t){&icon_music, app_open_music_path};
+    if (ext && !strcasecmp(ext, ".txt")) return (file_handler_t){&icon_reader, app_open_reader_path};
+    if (ext && !strcasecmp(ext, ".nes")) return (file_handler_t){&icon_nes, app_open_nes_path};
     if (ext && (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".m4v") || !strcasecmp(ext, ".avi") ||
-                !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg"))) return &icon_video;
-    return NULL;
+                !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg")))
+        return (file_handler_t){&icon_video, app_open_video_path};
+    if (app_gallery_format(entry->path) != APP_IMAGE_UNKNOWN)
+        return (file_handler_t){LV_SYMBOL_IMAGE, app_open_image_path};
+    return (file_handler_t){LV_SYMBOL_FILE, NULL};
 }
 
 static void files_cleanup(app_ui_t *ui)
@@ -379,7 +388,8 @@ static void files_item_options(app_ui_t *ui, files_page_t *page, const app_io_en
 static void file_clicked(lv_event_t *event)
 {
     app_ui_t *ui = lv_event_get_user_data(event);
-    if (!ui || ui->page_cleanup != files_cleanup) return;
+    if (!ui || ui->page_cleanup != files_cleanup ||
+        lv_obj_get_screen(lv_event_get_current_target_obj(event)) != ui->screen) return;
     files_page_t *page = ui->page_context;
     const size_t index = (size_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
     if (!page || index >= page->count || page->loading || page->mutating || page->dialog || ui->io_complete) return;
@@ -402,11 +412,8 @@ static void file_clicked(lv_event_t *event)
         files_refresh(ui);
         return;
     }
-    const char *ext = strrchr(item.path, '.');
-    const bool text = ext && !strcasecmp(ext, ".txt");
-    const bool audio = ext && (!strcasecmp(ext, ".wav") || !strcasecmp(ext, ".mp3") || !strcasecmp(ext, ".m4a"));
-    const bool image = app_gallery_format(item.path) != APP_IMAGE_UNKNOWN;
-    if (text || audio || image) {
+    const file_handler_t handler = file_handler(&item);
+    if (handler.open) {
         files_capture_entry_route(ui, page);
         app_files_return_t previous = {
             .exit_path_length = page->exit_path_length,
@@ -416,14 +423,10 @@ static void file_clicked(lv_event_t *event)
         };
         /* Opening a file frees this browser page. Keep its return location. */
         strlcpy(previous.directory, page->directory, sizeof(previous.directory));
-        if (text) app_open_reader_path(ui, item.path);
-        else if (audio) app_open_music_path(ui, item.path);
-        else app_open_image_path(ui, item.path);
+        handler.open(ui, item.path);
         ui->files_return = previous;
         ui->page_back = files_back_from_media;
     }
-    else if (ext && (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".m4v") || !strcasecmp(ext, ".avi") || !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg"))) app_open_video_path(ui, item.path);
-    else if (ext && !strcasecmp(ext, ".nes")) app_open_nes_path(ui, item.path);
     else app_ui_label_fmt(page->info, "文件大小 %llu 字节；此格式暂不支持打开", (unsigned long long)item.size);
 }
 
@@ -458,8 +461,7 @@ static void bind_file_row(lv_obj_t *row, size_t index, void *context)
     char name[sizeof(entry->path)];
     strlcpy(name, filename(entry->path), sizeof(name));
     app_text_sanitize_utf8(name, strlen(name));
-    const lv_image_dsc_t *icon = file_icon(entry);
-    lv_image_set_src(lv_obj_get_child(row, 0), icon ? (const void *)icon : (const void *)LV_SYMBOL_FILE);
+    lv_image_set_src(lv_obj_get_child(row, 0), file_handler(entry).icon);
     app_ui_label_text(lv_obj_get_child(row, 1), name);
     lv_obj_t *metadata = lv_obj_get_child(row, 2);
     const unsigned long long bytes = entry->size;

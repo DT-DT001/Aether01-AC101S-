@@ -1,4 +1,5 @@
 #include "aether_bluetooth.h"
+#include "aether_radio_guard.h"
 #include "bt_pcm.h"
 #include "sdkconfig.h"
 #if CONFIG_BT_HID_DEVICE_ENABLED
@@ -31,11 +32,11 @@
 #define PEER_ARGUMENTS(bda) (bda)[0], (bda)[1], (bda)[2], (bda)[3], (bda)[4], (bda)[5]
 static const char *TAG = "aether_bluetooth";
 typedef enum { CMD_SCAN, CMD_CONNECT, CMD_DISCONNECT } command_kind_t;
-typedef struct { command_kind_t kind; uint8_t address[6]; } command_t;
+typedef struct { command_kind_t kind; uint32_t session; uint8_t address[6]; } command_t;
 struct aether_bluetooth {
     portMUX_TYPE lock;
     SemaphoreHandle_t producer, requests;
-    QueueHandle_t commands, remote;
+    QueueHandle_t commands, remote, wake;
     atomic_bool desired, terminate, done, media_requested, task_created; /* desired is the headset request. */
     atomic_bool controller_enabled, full_stop_requested;
     atomic_int a2dp_state, ct_state, tg_state;
@@ -49,7 +50,7 @@ struct aether_bluetooth {
     bool connecting;
     bool active, ct_connected, get_caps, register_volume, volume_supported;
     bool volume_dirty, tg_interim, tg_registered;
-    uint32_t generation, ack_serial, request_revision;
+    uint32_t generation, ack_serial, request_revision, audio_session;
     esp_a2d_media_ctrl_t ack_cmd, control;
     esp_a2d_media_ctrl_ack_t ack_status;
     int64_t control_started, connecting_started, disconnect_started, retry_at;
@@ -69,6 +70,13 @@ static bool s_terminal;
 static TickType_t milliseconds(uint32_t ms)
 { TickType_t ticks = pdMS_TO_TICKS(ms); return ms && !ticks ? 1 : ticks; }
 static void pause_ms(uint32_t ms) { vTaskDelay(milliseconds(ms)); }
+static void wake_manager(struct aether_bluetooth *h)
+{
+    /* Coalesce requests without consuming audio command slots. Queue lifetime
+     * extends past manager completion, including a concurrent delete request. */
+    const uint8_t signal = 1;
+    (void)xQueueSend(h->wake, &signal, 0);
+}
 static struct aether_bluetooth *callback_acquire(void)
 {
     portENTER_CRITICAL(&s_instance_lock);
@@ -123,6 +131,10 @@ static void cancel_stream_locked(struct aether_bluetooth *h)
 }
 static void remote_event(struct aether_bluetooth *h, aether_bluetooth_remote_action_t action, uint8_t volume)
 {
+    portENTER_CRITICAL(&h->lock);
+    const bool ready = atomic_load(&h->desired) && h->status.connected && h->status.state == AETHER_BT_CONNECTED;
+    portEXIT_CRITICAL(&h->lock);
+    if (!ready) return;
     aether_bluetooth_remote_event_t event = {.action = action, .volume = volume};
     if (xQueueSend(h->remote, &event, 0) != pdPASS) {
         portENTER_CRITICAL(&h->lock);
@@ -304,6 +316,18 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             ESP_LOGI(TAG, "A2DP codec type=%u frequency_mask=0x%x channel_mask=0x%x",
                 param->audio_cfg.mcc.type, param->audio_cfg.mcc.cie.sbc_info.samp_freq, param->audio_cfg.mcc.cie.sbc_info.ch_mode);
         portENTER_CRITICAL(&h->lock);
+        /* HID can temporarily make the same controller connectable. A late
+         * callback from an old headset must not replace the selected peer,
+         * reset the new FIFO, or disconnect a different audio route. */
+        const uint8_t *peer = event == ESP_A2D_CONNECTION_STATE_EVT ? param->conn_stat.remote_bda :
+                              event == ESP_A2D_AUDIO_CFG_EVT ? param->audio_cfg.remote_bda :
+                              event == ESP_A2D_AUDIO_STATE_EVT ? param->audio_stat.remote_bda : NULL;
+        if (peer && ((!h->connecting && !h->status.connected) ||
+                     memcmp(peer, h->status.peer.address, 6))) {
+            portEXIT_CRITICAL(&h->lock);
+            callback_release();
+            return;
+        }
         if (event == ESP_A2D_CONNECTION_STATE_EVT) {
             bool connected = param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED;
             if (connected) {
@@ -320,6 +344,8 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                     h->status.last_error = ESP_FAIL;
                 h->status.a2dp_disconnect_reason = param->conn_stat.disc_rsn;
                 h->connecting = false;
+                h->ct_connected = h->volume_supported = h->tg_registered = false;
+                h->get_caps = h->register_volume = h->tg_interim = false;
                 h->status.connected = h->status.streaming = false;
                 h->status.sample_rate = 0; h->status.channels = 0;
                 if (h->status.enabled && h->status.state != AETHER_BT_STOPPING) h->status.state = AETHER_BT_IDLE;
@@ -335,10 +361,15 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
                 (mode == ESP_A2D_SBC_CIE_CH_MODE_STEREO || mode == ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO ||
                  mode == ESP_A2D_SBC_CIE_CH_MODE_DUAL_CHANNEL) ? 2 : 0;
             if (mcc->type != ESP_A2D_MCT_SBC || !rate || !channels) {
+                cancel_stream_locked(h);
+                atomic_store(&h->media_requested, false);
                 h->status.last_error = ESP_ERR_NOT_SUPPORTED;
                 h->status.sample_rate = 0; h->status.channels = 0;
             } else {
-                if (h->status.sample_rate != rate || h->status.channels != channels) cancel_stream_locked(h);
+                if (h->status.sample_rate != rate || h->status.channels != channels) {
+                    cancel_stream_locked(h);
+                    atomic_store(&h->media_requested, false);
+                }
                 h->status.sample_rate = rate; h->status.channels = (uint8_t)channels;
             }
         } else if (event == ESP_A2D_AUDIO_STATE_EVT) {
@@ -467,11 +498,9 @@ static bool wait_profile(struct aether_bluetooth *h, atomic_int *state, int desi
     }
     return atomic_load(state) == desired;
 }
-static esp_err_t initialize(struct aether_bluetooth *h)
+static esp_err_t start_controller(struct aether_bluetooth *h)
 {
     esp_err_t error;
-    h->fifo = heap_caps_calloc(FIFO_FRAMES * 2U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!h->fifo) return ESP_ERR_NO_MEM;
     if (!h->controller_initialized) {
         const unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
         const size_t available = heap_caps_get_free_size(caps);
@@ -497,6 +526,16 @@ static esp_err_t initialize(struct aether_bluetooth *h)
     } else {
         ESP_LOGI(TAG, "starting Bluetooth host on retained controller");
     }
+    return ESP_OK;
+}
+static esp_err_t initialize(struct aether_bluetooth *h)
+{
+    h->fifo = heap_caps_calloc(FIFO_FRAMES * 2U, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!h->fifo) return ESP_ERR_NO_MEM;
+    if (!aether_radio_begin_startup()) return ESP_ERR_TIMEOUT;
+    esp_err_t error = start_controller(h);
+    aether_radio_end_startup();
+    if (error != ESP_OK) return error;
     error = esp_bluedroid_init(); if (error != ESP_OK) return error; h->host_initialized = true;
     error = esp_bluedroid_enable(); if (error != ESP_OK) return error; h->host_enabled = true;
     error = esp_bt_gap_register_callback(gap_callback); if (error != ESP_OK) return error;
@@ -637,6 +676,7 @@ static esp_err_t shutdown_radio(struct aether_bluetooth *h)
     h->control = ESP_A2D_MEDIA_CTRL_NONE;
     portENTER_CRITICAL(&h->lock);
     h->status.enabled = h->status.connected = h->status.scanning = h->status.streaming = false;
+    h->status.device_count = 0;
     h->connecting = false;
     if (!atomic_load(&h->controller_enabled)) atomic_store(&h->full_stop_requested, false);
     h->status.sample_rate = 0; h->status.channels = 0;
@@ -724,13 +764,24 @@ static esp_err_t disconnect_peer(struct aether_bluetooth *h, const uint8_t addre
     }
     return error;
 }
+static bool command_current_locked(struct aether_bluetooth *h, const command_t *command)
+{
+    return h->audio_session == command->session && atomic_load(&h->desired) &&
+           !atomic_load(&h->full_stop_requested) && h->status.enabled;
+}
 static void process_command(struct aether_bluetooth *h, const command_t *command)
 {
-    aether_bluetooth_status_t status; aether_bluetooth_get_status(h, &status);
-    if (!status.enabled || !atomic_load(&h->desired)) { set_error(h, ESP_ERR_INVALID_STATE); return; }
+    portENTER_CRITICAL(&h->lock);
+    const bool current = command_current_locked(h, command);
+    aether_bluetooth_status_t status = h->status;
+    portEXIT_CRITICAL(&h->lock);
+    if (!current) return;
     if (command->kind == CMD_SCAN) {
         if (status.connected || status.state != AETHER_BT_IDLE || status.scanning) { set_error(h, ESP_ERR_INVALID_STATE); return; }
-        portENTER_CRITICAL(&h->lock); h->status.device_count = 0; h->status.scanning = true; h->status.state = AETHER_BT_SCANNING; ++h->status.revision; portEXIT_CRITICAL(&h->lock);
+        portENTER_CRITICAL(&h->lock);
+        if (!command_current_locked(h,command)) { portEXIT_CRITICAL(&h->lock); return; }
+        h->status.device_count = 0; h->status.scanning = true; h->status.state = AETHER_BT_SCANNING; ++h->status.revision;
+        portEXIT_CRITICAL(&h->lock);
         esp_err_t error = esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0);
         if (error != ESP_OK) {
             set_error(h, error); portENTER_CRITICAL(&h->lock); h->status.scanning = false; h->status.state = AETHER_BT_IDLE; portEXIT_CRITICAL(&h->lock);
@@ -745,6 +796,7 @@ static void process_command(struct aether_bluetooth *h, const command_t *command
             if (status.scanning || !atomic_load(&h->desired)) { set_error(h, ESP_ERR_TIMEOUT); return; }
         }
         portENTER_CRITICAL(&h->lock);
+        if (!command_current_locked(h,command)) { portEXIT_CRITICAL(&h->lock); return; }
         memset(&h->status.peer, 0, sizeof(h->status.peer)); memcpy(h->status.peer.address, command->address, 6);
         for (unsigned i = 0; i < h->status.device_count; ++i)
             if (!memcmp(h->devices[i].address, command->address, 6)) h->status.peer = h->devices[i];
@@ -815,6 +867,7 @@ static void manager(void *argument)
                 ++h->status.revision;
                 if (h->request_revision == revision) {
                     atomic_store(&h->desired, false);
+                    ++h->audio_session;
                     atomic_store(&h->full_stop_requested, true);
 #if CONFIG_BT_HID_DEVICE_ENABLED
                     if (h->hid_requested) bt_hid_error(&h->hid, error);
@@ -857,7 +910,10 @@ static void manager(void *argument)
                  * publish IDLE and overlap another connection on that link. */
                 ESP_LOGW(TAG, "disconnect completion timeout: closing radio; explicit re-enable required");
                 portENTER_CRITICAL(&h->lock);
-                if (h->request_revision == revision) atomic_store(&h->desired, false);
+                if (h->request_revision == revision) {
+                    atomic_store(&h->desired, false);
+                    ++h->audio_session;
+                }
                 atomic_store(&h->full_stop_requested, true);
                 h->status.last_error = ESP_ERR_TIMEOUT;
                 h->status.state = AETHER_BT_STOPPING;
@@ -867,9 +923,6 @@ static void manager(void *argument)
                 portEXIT_CRITICAL(&h->lock);
                 h->cleanup_pending = true;
             }
-        } else if (!audio_requested) {
-            command_t unused;
-            while (xQueueReceive(h->commands,&unused,0) == pdPASS) {}
         }
 #if CONFIG_BT_HID_DEVICE_ENABLED
         if (h->host_enabled && !h->cleanup_pending) {
@@ -877,7 +930,13 @@ static void manager(void *argument)
                 status.state == AETHER_BT_DISCONNECTING);
         }
 #endif
-        pause_ms(10);
+        /* Keep active HID and A2DP service cadence. With both roles parked,
+         * no callback needs service and polling would wake the MCU at 100 Hz. */
+        if (!h->cleanup_pending && !h->host_initialized && !h->fifo && !radio_requested(h) &&
+            !atomic_load(&h->full_stop_requested) && !atomic_load(&h->terminate)) {
+            uint8_t signal;
+            (void)xQueueReceive(h->wake, &signal, portMAX_DELAY);
+        } else pause_ms(10);
     }
 }
 
@@ -995,11 +1054,13 @@ esp_err_t aether_bluetooth_new(const aether_bluetooth_config_t *config, aether_b
     h->producer = xSemaphoreCreateMutex();
     h->requests = xSemaphoreCreateMutex();
     h->commands = xQueueCreate(8,sizeof(command_t)); h->remote = xQueueCreate(16,sizeof(aether_bluetooth_remote_event_t));
-    if (!h->producer || !h->requests || !h->commands || !h->remote) {
+    h->wake = xQueueCreate(1, sizeof(uint8_t));
+    if (!h->producer || !h->requests || !h->commands || !h->remote || !h->wake) {
         if (h->producer) vSemaphoreDelete(h->producer);
         if (h->requests) vSemaphoreDelete(h->requests);
         if (h->commands) vQueueDelete(h->commands);
         if (h->remote) vQueueDelete(h->remote);
+        if (h->wake) vQueueDelete(h->wake);
         free(h); return ESP_ERR_NO_MEM;
     }
     portENTER_CRITICAL(&s_instance_lock);
@@ -1008,7 +1069,7 @@ esp_err_t aether_bluetooth_new(const aether_bluetooth_config_t *config, aether_b
     portEXIT_CRITICAL(&s_instance_lock);
     if (busy) {
         vSemaphoreDelete(h->producer); vSemaphoreDelete(h->requests);
-        vQueueDelete(h->commands); vQueueDelete(h->remote); free(h);
+        vQueueDelete(h->commands); vQueueDelete(h->remote); vQueueDelete(h->wake); free(h);
         return ESP_ERR_INVALID_STATE;
     }
     *out = h; return ESP_OK;
@@ -1041,6 +1102,7 @@ esp_err_t aether_bluetooth_set_enabled(aether_bluetooth_handle_t h, bool enabled
         ++h->request_revision;
         ++h->status.revision;
         if (!enabled) {
+            ++h->audio_session;
             if (atomic_load(&h->task_created)) atomic_store(&h->full_stop_requested, true);
             if (atomic_load(&h->controller_enabled) || h->status.state == AETHER_BT_STARTING)
                 h->status.state = AETHER_BT_STOPPING;
@@ -1050,7 +1112,8 @@ esp_err_t aether_bluetooth_set_enabled(aether_bluetooth_handle_t h, bool enabled
 #endif
         }
         portEXIT_CRITICAL(&h->lock);
-        if (!enabled) sink_stop(h);
+        if (!enabled) { xQueueReset(h->commands); sink_stop(h); }
+        wake_manager(h);
     }
     xSemaphoreGive(h->requests);
     return result;
@@ -1058,8 +1121,12 @@ esp_err_t aether_bluetooth_set_enabled(aether_bluetooth_handle_t h, bool enabled
 static esp_err_t enqueue(struct aether_bluetooth *h, command_kind_t kind, const uint8_t *address)
 {
     if (!h) return ESP_ERR_INVALID_ARG;
-    if (!atomic_load(&h->desired) || atomic_load(&h->terminate)) return ESP_ERR_INVALID_STATE;
-    command_t command = {.kind = kind}; if (address) memcpy(command.address,address,6);
+    portENTER_CRITICAL(&h->lock);
+    const bool ready = atomic_load(&h->desired) && !atomic_load(&h->terminate);
+    command_t command = {.kind = kind, .session = h->audio_session};
+    portEXIT_CRITICAL(&h->lock);
+    if (!ready) return ESP_ERR_INVALID_STATE;
+    if (address) memcpy(command.address,address,6);
     return xQueueSend(h->commands,&command,0) == pdPASS ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 esp_err_t aether_bluetooth_scan(aether_bluetooth_handle_t h) { return enqueue(h,CMD_SCAN,NULL); }
@@ -1114,6 +1181,7 @@ esp_err_t aether_bluetooth_hid_set_enabled(aether_bluetooth_handle_t h, bool ena
         ++h->request_revision;
         if (!enabled) bt_hid_request(&h->hid, false);
         portEXIT_CRITICAL(&h->lock);
+        wake_manager(h);
     } else {
         bt_hid_error(&h->hid, result);
     }
@@ -1233,6 +1301,7 @@ esp_err_t aether_bluetooth_del(aether_bluetooth_handle_t h)
 #endif
     portEXIT_CRITICAL(&h->lock);
     sink_stop(h);
+    wake_manager(h);
     xSemaphoreGive(h->requests);
     const int64_t deadline = esp_timer_get_time() + 15000000;
     while (atomic_load(&h->task_created) && !atomic_load(&h->done) && esp_timer_get_time() < deadline) pause_ms(10);
@@ -1242,6 +1311,6 @@ esp_err_t aether_bluetooth_del(aether_bluetooth_handle_t h)
         pause_ms(1); portENTER_CRITICAL(&s_instance_lock); callbacks = s_callbacks; portEXIT_CRITICAL(&s_instance_lock);
     }
     vSemaphoreDelete(h->producer); vSemaphoreDelete(h->requests);
-    vQueueDelete(h->commands); vQueueDelete(h->remote); free(h);
+    vQueueDelete(h->commands); vQueueDelete(h->remote); vQueueDelete(h->wake); free(h);
     return ESP_OK;
 }

@@ -6,6 +6,7 @@
 #include "app_lyrics.h"
 
 static unsigned io_requests;
+uint32_t music_media_generation = 1;
 static unsigned lyric_requests;
 static void (*pending_complete)(app_ui_t *, const app_io_result_t *);
 static app_io_operation_t pending_operation;
@@ -594,6 +595,35 @@ static void test_synchronized_lyrics(app_ui_t *ui)
     puts("PASS music finds adjacent and Lyrics-folder LRC, follows seek, discards stale lyrics and defers a refresh safely");
 }
 
+static void test_fast_remount(app_ui_t *ui)
+{
+    app_io_entry_t old = {.path="/sdcard/Music/before.mp3"};
+    app_io_entry_t replacement = {.path="/sdcard/Music/after.mp3"};
+    app_io_result_t catalog = {.operation=APP_IO_CATALOG,.entries=&old,.count=1,
+                               .total_count=1,.playlist_prepared=true};
+    const unsigned selections = ui_playlist_selects;
+    open_music(ui, old.path);
+    ++music_media_generation; /* Removal and reinsertion entirely between two timer ticks. */
+    complete_catalog(ui, &catalog);
+    advance(240);
+    assert(ui_playlist_selects == selections && pending_complete && pending_operation == APP_IO_CATALOG);
+    catalog.entries = &replacement;
+    complete_catalog(ui, &catalog);
+    click_label(ui, "曲库");
+    advance(140);
+    lv_obj_t *row = find(ui->screen, "after.mp3");
+    assert(row && lv_obj_is_visible(row) && !find(ui->screen, "before.mp3"));
+    ++music_media_generation;
+    lv_obj_send_event(lv_obj_get_parent(row), LV_EVENT_CLICKED, NULL);
+    advance(240);
+    assert(ui_playlist_selects == selections && pending_complete && pending_operation == APP_IO_CATALOG);
+    complete_catalog(ui, &catalog);
+    assert(ui_playlist_selects == selections && !pending_complete);
+    click_label(ui, "after.mp3");
+    assert(ui_playlist_selects == selections + 1);
+    puts("PASS rapid TF remount retires old autoplay requests and row indices before selection");
+}
+
 int main(void)
 {
     test_lrc_parser();
@@ -679,6 +709,7 @@ int main(void)
     test_seek_screen_handoff(&ui, input);
     test_seek_feedback(&ui, input);
     test_synchronized_lyrics(&ui);
+    test_fast_remount(&ui);
     if(ui.timer)lv_timer_delete(ui.timer);
     const unsigned releases=music_page_releases;
     if(ui.page_cleanup)ui.page_cleanup(&ui);

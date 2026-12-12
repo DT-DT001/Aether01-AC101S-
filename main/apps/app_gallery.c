@@ -511,7 +511,14 @@ static void gallery_timer(lv_timer_t *timer)
         const esp_err_t result = app_theme_write_status();
         if (result == ESP_ERR_NOT_FINISHED) return;
         page->saving = false;
-        if (page->pending_exit) { page->pending_exit(ui); return; }
+        if (page->pending_exit) {
+            /* Back can close only the viewer and leave this picker alive.
+             * Consume the request before navigating, which may free page. */
+            void (*destination)(app_ui_t *) = page->pending_exit;
+            page->pending_exit = NULL;
+            destination(ui);
+            return;
+        }
         if (result == ESP_OK) { app_open_theme(ui); return; }
         app_ui_label_text(page->image_label, "壁纸保存失败，返回列表后重试");
         viewer_controls(page);

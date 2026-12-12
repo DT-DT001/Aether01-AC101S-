@@ -40,7 +40,7 @@ const char *esp_err_to_name(esp_err_t error)
 lv_obj_t *app_ui_add_text(lv_obj_t *parent,const char *text,lv_align_t align,int32_t x,int32_t y,uint32_t color,const lv_font_t *font)
 {
     assert(pthread_equal(pthread_self(),gui)&&parent==(void *)6&&align==LV_ALIGN_BOTTOM_RIGHT);
-    assert(x==-12&&y==-8&&color==0xFFD180&&font==&lv_font_montserrat_20);
+    assert(x==-36&&y==-18&&color==0xFFD180&&font==&lv_font_montserrat_20);
     lv_obj_t *obj=calloc(1,sizeof(*obj));assert(obj);snprintf(obj->text,sizeof(obj->text),"%s",text);++labels_created;return obj;
 }
 void app_ui_label_text(lv_obj_t *obj,const char *text)
@@ -93,6 +93,16 @@ static app_ui_t create(void)
 static void test_integration(void)
 {
     app_ui_t ui=create();ui.service_timer=&ui;assert(app_ui_media_control_init(&ui)==ESP_OK);owner=1;
+    assert(test_service_period_ms(&ui,false,false,ESP_OK)==100);
+    assert(test_service_period_ms(&ui,false,true,ESP_ERR_TIMEOUT)==100);
+    assert(test_service_period_ms(&ui,false,true,ESP_OK)==32);
+    ui.media_active=true;
+    assert(test_service_period_ms(&ui,false,false,ESP_OK)==32);
+    assert(test_service_period_ms(&ui,true,false,ESP_OK)==8);
+    ui.media_active=false;ui.touch_restore_pending=true;
+    assert(test_service_period_ms(&ui,false,false,ESP_OK)==8);ui.touch_restore_pending=false;
+    ui.io_complete=complete;assert(test_service_period_ms(&ui,false,false,ESP_OK)==16);ui.io_complete=NULL;
+    puts("PASS 8ms active playback/touch recovery, 16ms pending IO, 32ms pause/release, 100ms idle/error");
     const app_io_request_t requests[]={
         {.operation=APP_IO_MUSIC},{.operation=APP_IO_VIDEO},{.operation=APP_IO_NES},
         {.operation=APP_IO_PREPARE,.filter=APP_IO_VIDEO},{.operation=APP_IO_CATALOG,.filter=APP_IO_MUSIC},
@@ -136,6 +146,40 @@ static void test_races_and_bounds(void)
     app_ui_media_control_delete(&ui);assert(app_ui_queue_media_control(&ui,AETHER_BT_REMOTE_PLAY)==ESP_ERR_INVALID_ARG);
     app_ui_media_control_process(&ui);
     puts("PASS 16-slot nonblocking queue, producer late-send epoch race, page invalidation and no worker-thread LVGL calls");
+}
+static void test_transient_owner_race(void)
+{
+    app_ui_t ui=create();ui.service_timer=&ui;assert(app_ui_media_control_init(&ui)==ESP_OK);
+    const unsigned before=dispatched;
+    for(unsigned i=0;i<100;++i){
+        /* A remote command copied the current epoch, then its producer lost
+         * the CPU until the UI observed both edges of a temporary gate. */
+        pause_send=true;send_entered=resume_send=false;
+        pthread_t thread;assert(!pthread_create(&thread,NULL,producer,&ui));
+        pthread_mutex_lock(&pause_lock);
+        while(!send_entered)pthread_cond_wait(&pause_signal,&pause_lock);
+        pthread_mutex_unlock(&pause_lock);
+        switch (i%5) {
+        case 0: release_pending=true; break;
+        case 1: intercom_busy=true; break;
+        case 2: atomic_store(&usb_blocked,true); break;
+        case 3: power_status.shutdown_state=APP_POWER_SHUTDOWN_REQUESTED; break;
+        default: ui.test_input_blocked=true; break;
+        }
+        test_service_timer(&ui);assert(ui.media_control_blocked);
+        const uint32_t blocked_epoch=ui.media_control_epoch;
+        test_service_timer(&ui);assert(blocked_epoch==ui.media_control_epoch);
+        release_pending=intercom_busy=ui.test_input_blocked=false;
+        power_status.shutdown_state=APP_POWER_SHUTDOWN_IDLE;atomic_store(&usb_blocked,false);
+        test_service_timer(&ui);assert(!ui.media_control_blocked);
+        pthread_mutex_lock(&pause_lock);resume_send=true;pthread_cond_broadcast(&pause_signal);
+        pthread_mutex_unlock(&pause_lock);assert(!pthread_join(thread,NULL));pause_send=false;
+        test_service_timer(&ui);assert(dispatched==before+i);
+        assert(app_ui_queue_media_control(&ui,AETHER_BT_REMOTE_PAUSE)==ESP_OK);
+        test_service_timer(&ui);assert(dispatched==before+i+1);
+    }
+    app_ui_media_control_delete(&ui);
+    puts("PASS 100 delayed producers across media release, intercom, USB, power and input gates");
 }
 static void test_recorder_ownership(void)
 {
@@ -243,4 +287,4 @@ static void test_intercom_ownership(void)
     assert(dispatched == before + 1);
     app_ui_media_control_delete(&ui);
 }
-int main(void){gui=pthread_self();test_integration();test_races_and_bounds();test_recorder_ownership();test_usb_ownership();test_release_feedback();test_power_and_user_key_service();test_intercom_ownership();return 0;}
+int main(void){gui=pthread_self();test_integration();test_races_and_bounds();test_transient_owner_race();test_recorder_ownership();test_usb_ownership();test_release_feedback();test_power_and_user_key_service();test_intercom_ownership();return 0;}

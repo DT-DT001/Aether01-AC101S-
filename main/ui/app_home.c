@@ -20,8 +20,8 @@ typedef struct {
 
 static const home_app_t apps[] = {
     {&icon_clock, "时钟", 0xC4AEFF, app_open_clock, NULL},
-    {NULL, "天气", 0xF2BD74, app_open_weather, LV_SYMBOL_TINT},
-    {NULL, "日历", 0xA8BCFF, app_open_calendar, LV_SYMBOL_LIST},
+    {NULL, "天气", 0xF2BD74, app_open_weather, NULL},
+    {NULL, "日历", 0xA8BCFF, app_open_calendar, NULL},
     {NULL, "记事本", 0xF0D487, app_open_notes, LV_SYMBOL_EDIT},
     {&icon_music, "音乐", 0xFFAC88, app_open_music, NULL},
     {&icon_reader, "阅读", 0x7EDDB6, app_open_reader, NULL},
@@ -48,7 +48,7 @@ size_t app_home_app_count(void) { return sizeof(apps) / sizeof(apps[0]); }
 
 enum {
     HOME_WIFI, HOME_BT, HOME_SD, HOME_DATE, HOME_CITY, HOME_TEMP, HOME_CONDITION,
-    HOME_SUN, HOME_CLOUD, HOME_RAIN,
+    HOME_WEATHER,
 };
 
 static void status_color(lv_obj_t *icon, uint32_t value)
@@ -58,7 +58,7 @@ static void status_color(lv_obj_t *icon, uint32_t value)
         lv_obj_set_style_text_color(icon, color, 0);
 }
 
-static void update_status(app_ui_t *ui)
+static bool update_status(app_ui_t *ui)
 {
     const uint32_t inactive = 0x7984A2, waiting = 0xE9BB78, active = 0xA4EBD4;
     aether_wifi_status_t wifi = {0};
@@ -78,24 +78,104 @@ static void update_status(app_ui_t *ui)
     aether_storage_status_t storage = {0};
     (void)aether_storage_get_status(ui->storage, &storage);
     status_color(ui->app_obj[HOME_SD], storage.mounted ? active : storage.card_inserted ? waiting : inactive);
+    return wifi.connected;
 }
 
-static void show_when(lv_obj_t *object, bool visible)
+typedef enum {
+    SKY_UNKNOWN, SKY_CLEAR, SKY_PARTLY_CLOUDY, SKY_OVERCAST, SKY_FOG, SKY_RAIN, SKY_SNOW, SKY_STORM
+} sky_t;
+
+static sky_t weather_symbol(const app_weather_snapshot_t *weather)
 {
-    if (visible && lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN))
-        lv_obj_remove_flag(object, LV_OBJ_FLAG_HIDDEN);
-    else if (!visible && !lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN))
-        lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
+    if (!weather->valid) return SKY_UNKNOWN;
+    switch (weather->weather_code) {
+    case 0: return SKY_CLEAR;
+    case 1: case 2: return SKY_PARTLY_CLOUDY;
+    case 3: return SKY_OVERCAST;
+    case 45: case 48: return SKY_FOG;
+    case 51: case 53: case 55: case 56: case 57: case 61: case 63: case 65:
+    case 66: case 67: case 80: case 81: case 82: return SKY_RAIN;
+    case 71: case 73: case 75: case 77: case 85: case 86: return SKY_SNOW;
+    case 95: case 96: case 99: return SKY_STORM;
+    default: return SKY_UNKNOWN;
+    }
+}
+
+/* One vector object serves both the 48px launcher and the 96px desktop.
+ * Draw from the cached symbol only, never query a service during rendering. */
+static void weather_draw(lv_event_t *event)
+{
+    lv_obj_t *icon = lv_event_get_target_obj(event);
+    lv_layer_t *layer = lv_event_get_layer(event);
+    lv_area_t box;
+    lv_obj_get_coords(icon, &box);
+    const int scale = lv_area_get_width(&box) / 48;
+    const sky_t sky = (sky_t)(uintptr_t)lv_obj_get_user_data(icon);
+    const uint32_t cloud = sky == SKY_UNKNOWN ? 0x9AA9C8 : 0xDFE7FF;
+    const int lift = sky >= SKY_FOG ? -5 : 0;
+    struct { int x, y, w, h; uint32_t color; } pieces[] = {
+        {10, 10, 28, 28, 0xFFCE72},
+        {6, 7, 20, 20, 0xFFCE72},
+        {7, 24 + lift, 35, 12, cloud},
+        {12, 15 + lift, 19, 19, cloud},
+        {24, 19 + lift, 14, 14, cloud},
+    };
+    lv_draw_fill_dsc_t fill;
+    lv_draw_fill_dsc_init(&fill);
+    fill.radius = LV_RADIUS_CIRCLE;
+    const int first = sky == SKY_CLEAR ? 0 : sky == SKY_PARTLY_CLOUDY ? 1 : 2;
+    const int end = sky == SKY_CLEAR ? 1 : 5;
+    for (int i = first; i < end; ++i) {
+        lv_area_t area;
+        lv_area_set(&area, box.x1 + pieces[i].x * scale, box.y1 + pieces[i].y * scale,
+                    box.x1 + (pieces[i].x + pieces[i].w) * scale - 1,
+                    box.y1 + (pieces[i].y + pieces[i].h) * scale - 1);
+        fill.color = lv_color_hex(pieces[i].color);
+        lv_draw_fill(layer, &fill, &area);
+    }
+    if (sky < SKY_FOG) return;
+    static const int8_t strokes[][3][4] = {
+        {{10,35,30,35}, {19,39,38,39}, {0,0,0,0}}, /* fog */
+        {{17,34,15,39}, {25,34,22,41}, {33,34,31,39}}, /* rain */
+        {{14,36,14,37}, {23,39,23,40}, {32,36,32,37}}, /* snow */
+        {{26,29,21,35}, {21,35,27,35}, {27,35,22,42}}, /* lightning */
+    };
+    lv_draw_line_dsc_t line;
+    lv_draw_line_dsc_init(&line);
+    line.width = (sky == SKY_SNOW ? 4 : sky == SKY_STORM ? 3 : 2) * scale;
+    line.color = lv_color_hex(sky == SKY_STORM ? 0xFFCE72 : sky == SKY_SNOW ? 0xDFE7FF : 0x8FCCFF);
+    line.round_start = line.round_end = 1;
+    for (int i = 0; i < (sky == SKY_FOG ? 2 : 3); ++i) {
+        const int8_t *p = strokes[sky - SKY_FOG][i];
+        line.p1 = (lv_point_precise_t){box.x1 + p[0] * scale, box.y1 + p[1] * scale};
+        line.p2 = (lv_point_precise_t){box.x1 + p[2] * scale, box.y1 + p[3] * scale};
+        lv_draw_line(layer, &line);
+    }
 }
 
 static void update_home(lv_timer_t *timer)
 {
     app_ui_t *ui = lv_timer_get_user_data(timer);
-    update_status(ui);
-    if (!ui->home_time) return;
+    const bool online = update_status(ui);
+    if (ui->home_time && online) app_weather_refresh(false);
+    app_weather_snapshot_t weather;
+    app_weather_get(&weather);
+    lv_obj_t *icon = ui->app_obj[HOME_WEATHER];
+    const sky_t sky = weather_symbol(&weather);
+    if ((sky_t)(uintptr_t)lv_obj_get_user_data(icon) != sky) {
+        lv_obj_set_user_data(icon, (void *)(uintptr_t)sky);
+        lv_obj_invalidate(icon);
+    }
     app_telemetry_snapshot_t telemetry;
     app_telemetry_get(&telemetry);
-    if (telemetry.rtc_error == ESP_OK && !telemetry.rtc.oscillator_stopped) {
+    const bool valid_date = telemetry.rtc_error == ESP_OK && !telemetry.rtc.oscillator_stopped &&
+        telemetry.rtc.day >= 1 && telemetry.rtc.day <= 31;
+    if (!ui->home_time) {
+        if (valid_date) app_ui_label_fmt(ui->app_obj[HOME_DATE], "%u", telemetry.rtc.day);
+        else app_ui_label_text(ui->app_obj[HOME_DATE], "--");
+        return;
+    }
+    if (valid_date) {
         const pcf85063_time_t *now = &telemetry.rtc;
         static const char *const weekdays[] = {"日", "一", "二", "三", "四", "五", "六"};
         app_ui_label_fmt(ui->home_time, "%02u:%02u", now->hour, now->minute);
@@ -105,22 +185,18 @@ static void update_home(lv_timer_t *timer)
         app_ui_label_text(ui->home_time, "--:--");
         app_ui_label_text(ui->app_obj[HOME_DATE], "");
     }
-    app_weather_refresh(false);
-    app_weather_snapshot_t weather;
-    app_weather_get(&weather);
     app_ui_label_text(ui->app_obj[HOME_CITY], app_weather_city(weather.city));
     if (weather.valid) app_ui_label_fmt(ui->app_obj[HOME_TEMP], "%d°", weather.temperature_c);
     else app_ui_label_text(ui->app_obj[HOME_TEMP], "--°");
     app_ui_label_text(ui->app_obj[HOME_CONDITION], weather.valid ?
                       app_weather_condition(weather.weather_code) : "");
-    show_when(ui->app_obj[HOME_SUN], weather.valid && weather.weather_code <= 2);
-    show_when(ui->app_obj[HOME_CLOUD], !weather.valid || weather.weather_code != 0);
-    show_when(ui->app_obj[HOME_RAIN], weather.valid && weather.weather_code >= 51);
 }
 
 static void back_to_desktop(lv_event_t *event)
 {
-    app_ui_show_home(lv_event_get_user_data(event));
+    app_ui_t *ui = lv_event_get_user_data(event);
+    if (lv_obj_get_parent(lv_event_get_current_target_obj(event)) == ui->screen)
+        app_ui_show_home(ui);
 }
 
 static void open_app(lv_event_t *event)
@@ -229,6 +305,18 @@ static void status_bar(app_ui_t *ui, lv_obj_t *screen)
     ui->app_obj[HOME_SD] = app_ui_add_text(screen, LV_SYMBOL_SD_CARD, LV_ALIGN_TOP_RIGHT, -124, 21, muted, font);
 }
 
+static lv_obj_t *calendar_icon(app_ui_t *ui, lv_obj_t *parent)
+{
+    lv_obj_t *icon = shape(parent, 48, 48, 14, 0x292E48);
+    lv_obj_set_pos(shape(icon, 34, 34, 6, 0xE8EBFF), 7, 8);
+    lv_obj_set_pos(shape(icon, 34, 10, 4, 0xFA8598), 7, 8);
+    lv_obj_set_pos(shape(icon, 4, 8, 2, 0xFFF1DA), 14, 5);
+    lv_obj_set_pos(shape(icon, 4, 8, 2, 0xFFF1DA), 30, 5);
+    ui->app_obj[HOME_DATE] = app_ui_add_text(icon, "--", LV_ALIGN_CENTER, 0, 6,
+                                             0x222A45, &lv_font_montserrat_20);
+    return icon;
+}
+
 static lv_obj_t *air_mouse_icon(lv_obj_t *parent)
 {
     static const lv_point_precise_t outline[] = {
@@ -301,8 +389,9 @@ void app_ui_show_drawer(app_ui_t *ui)
     lv_obj_set_style_bg_color(screen, lv_color_hex(app_theme_background(0x141827)), 0);
     status_bar(ui, screen);
     lv_obj_t *home = lv_button_create(screen);
-    lv_obj_set_size(home, 50, 42);
+    lv_obj_set_size(home, 48, 44);
     lv_obj_set_pos(home, APP_HEADER_SIDE_INSET, APP_HEADER_TOP_INSET);
+    lv_obj_set_style_radius(home, 14, 0);
     lv_obj_set_style_bg_color(home, lv_color_hex(app_theme_background(0x242940)), 0);
     lv_obj_set_style_shadow_width(home, 0, 0);
     app_ui_add_text(home, LV_SYMBOL_HOME, LV_ALIGN_CENTER, 0, 0, 0xD6DDF7, &lv_font_montserrat_20);
@@ -321,6 +410,8 @@ void app_ui_show_drawer(app_ui_t *ui)
     lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_style_bg_color(grid, lv_color_hex(0x7794BB), LV_PART_SCROLLBAR);
     lv_obj_set_style_width(grid, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_right(grid, 1, LV_PART_SCROLLBAR);
+    lv_obj_set_style_pad_bottom(grid, 30, LV_PART_SCROLLBAR);
     ui->content = grid;
     for (size_t i = 0; i < app_home_app_count(); ++i) {
         lv_obj_t *tile = lv_button_create(grid);
@@ -340,6 +431,12 @@ void app_ui_show_drawer(app_ui_t *ui)
         if (apps[i].icon) {
             icon = lv_image_create(tile);
             lv_image_set_src(icon, apps[i].icon);
+        } else if (apps[i].open == app_open_calendar) {
+            icon = calendar_icon(ui, tile);
+        } else if (apps[i].open == app_open_weather) {
+            icon = shape(tile, 48, 48, 14, 0x263A58);
+            ui->app_obj[HOME_WEATHER] = icon;
+            lv_obj_add_event_cb(icon, weather_draw, LV_EVENT_DRAW_MAIN, NULL);
         } else if (apps[i].symbol) {
             icon = shape(tile, 48, 48, 14, 0x292E48);
             app_ui_add_text(icon, apps[i].symbol, LV_ALIGN_CENTER, 0, 0, apps[i].accent,
@@ -446,17 +543,11 @@ void app_ui_show_home(app_ui_t *ui)
     lv_obj_t *weather = shape(screen, 392, 116, 0, 0);
     lv_obj_set_style_bg_opa(weather, LV_OPA_TRANSP, 0);
     lv_obj_align(weather, LV_ALIGN_TOP_MID, 0, 181);
-    ui->app_obj[HOME_SUN] = shape(weather, 38, 38, LV_RADIUS_CIRCLE, 0xF8CE82);
-    lv_obj_set_pos(ui->app_obj[HOME_SUN], 26, 25);
-    lv_obj_t *cloud = shape(weather, 76, 38, 0, 0x262D48);
-    lv_obj_set_style_bg_opa(cloud, LV_OPA_TRANSP, 0);
-    lv_obj_set_pos(cloud, 27, 38);
-    lv_obj_set_pos(shape(cloud, 69, 22, 11, 0xD8DDFB), 0, 16);
-    lv_obj_set_pos(shape(cloud, 36, 32, 16, 0xD8DDFB), 9, 0);
-    lv_obj_set_pos(shape(cloud, 25, 23, 12, 0xD8DDFB), 38, 10);
-    ui->app_obj[HOME_CLOUD] = cloud;
-    ui->app_obj[HOME_RAIN] = app_ui_add_text(weather, LV_SYMBOL_TINT, LV_ALIGN_TOP_LEFT, 51, 78,
-                                            0x9ACCFF, &lv_font_montserrat_20);
+    lv_obj_t *icon = shape(weather, 96, 96, 0, 0);
+    lv_obj_set_style_bg_opa(icon, LV_OPA_TRANSP, 0);
+    lv_obj_set_pos(icon, 12, 10);
+    ui->app_obj[HOME_WEATHER] = icon;
+    lv_obj_add_event_cb(icon, weather_draw, LV_EVENT_DRAW_MAIN, NULL);
     ui->app_obj[HOME_CITY] = app_ui_add_text(weather, "", LV_ALIGN_TOP_LEFT, 114, 27,
                                             0xEFEBFF, app_ui_chinese_font_size(24));
     ui->app_obj[HOME_CONDITION] = app_ui_add_text(weather, "", LV_ALIGN_TOP_LEFT, 115, 66,

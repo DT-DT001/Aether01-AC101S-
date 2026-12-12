@@ -10,6 +10,7 @@
 static pthread_t worker;
 static struct { void (*fn)(void *); void *arg; } task;
 static atomic_uint imu_reads, baro_reads, rtc_reads;
+static atomic_bool imu_parked, baro_parked, fail_next_wake;
 static atomic_uint display_diagnostic_polls;
 static atomic_bool block_imu, imu_inside, unblock, quiesce_done, fail_imu;
 static atomic_bool no_new_imu_frame;
@@ -64,18 +65,20 @@ esp_err_t qmi8658a_read(void *h, qmi8658a_sample_t *s)
 }
 esp_err_t qmi8658a_read_fresh(void *h, qmi8658a_sample_t *s)
 {
+    assert(!atomic_load(&imu_parked));
     return atomic_load(&no_new_imu_frame) ? ESP_ERR_NOT_FINISHED : qmi8658a_read(h, s);
 }
 esp_err_t qmi8658a_set_sleep(void *handle, bool sleep)
 {
     assert(handle);
-    (void)sleep;
+    if (!sleep && atomic_exchange(&fail_next_wake, false)) return ESP_FAIL;
+    atomic_store(&imu_parked, sleep);
     return ESP_OK;
 }
 esp_err_t dps368_set_sleep(void *handle, bool sleep)
 {
     assert(handle);
-    (void)sleep;
+    atomic_store(&baro_parked, sleep);
     return ESP_OK;
 }
 bool qmi8658a_gyro_zero_add(qmi8658a_gyro_zero_t *window, const qmi8658a_sample_t *sample)
@@ -377,6 +380,25 @@ static void test_manual_calibration(void *imu)
 
 int main(void)
 {
+    uint32_t imu_until = UINT32_MAX - 30U, baro_until = imu_until;
+    assert(sensor_sleep_target(imu_until, false, APP_TELEMETRY_IMU_GAME, false, false, false,
+                               &imu_until, &baro_until) == APP_TELEMETRY_BAROMETER);
+    assert(sensor_sleep_target(200, false, 0, false, false, false, &imu_until, &baro_until)
+           == APP_TELEMETRY_BAROMETER);
+    assert(sensor_sleep_target(2000, false, 0, false, false, false, &imu_until, &baro_until) == SENSOR_MASK);
+    assert(sensor_sleep_target(2001, false, 0, false, true, false, &imu_until, &baro_until)
+           == APP_TELEMETRY_BAROMETER);
+    assert(sensor_sleep_target(2002, true, SENSOR_MASK, true, true, true, &imu_until, &baro_until)
+           == SENSOR_MASK);
+    puts("PASS demand standby grace across timer wrap, gyro calibration, fast games and suspend priority");
+    for (unsigned measuring = 0; measuring <= 1; ++measuring) {
+        const uint32_t interest = measuring ? 0 : APP_TELEMETRY_IMU_GAME;
+        sensor_sleep_target(3000, false, APP_TELEMETRY_BAROMETER, false, false, false,
+                            &imu_until, &baro_until);
+        assert(baro_until == 4000);
+        assert(sensor_sleep_target(3010, false, interest, false, false, measuring,
+                                   &imu_until, &baro_until) == APP_TELEMETRY_BAROMETER);
+    }
     assert(median_pressure((float[]){100001,109000,100000}) == 100001);
     assert(median_pressure((float[]){100001,96000,100000}) == 100000);
     assert(median_pressure((float[]){100001,100001,100001}) == 100001);
@@ -387,6 +409,21 @@ int main(void)
     vTaskDelay(120); assert(!atomic_load(&imu_reads) && !atomic_load(&baro_reads) && atomic_load(&rtc_reads));
     assert(!atomic_load(&measurement_samples));
     assert(atomic_load(&display_diagnostic_polls)>=2);
+    assert(atomic_load(&imu_parked) && atomic_load(&baro_parked));
+    atomic_store(&fail_next_wake, true);
+    app_telemetry_set_interest(APP_TELEMETRY_IMU);
+    vTaskDelay(120);
+    assert(atomic_load(&imu_parked) && !atomic_load(&imu_reads));
+    for (int j=0; j<700 && !atomic_load(&imu_reads); ++j) vTaskDelay(1);
+    assert(atomic_load(&imu_reads) && !atomic_load(&imu_parked) && atomic_load(&baro_parked));
+    assert(app_telemetry_gyro_calibration_begin() == ESP_OK);
+    app_telemetry_set_screen_suspended(true);
+    assert(app_telemetry_gyro_calibration_begin() == ESP_ERR_INVALID_STATE);
+    assert_calibration(APP_GYRO_CAL_CANCELLED, 0, 0, ESP_OK);
+    vTaskDelay(100);
+    assert(atomic_load(&imu_parked));
+    app_telemetry_set_screen_suspended(false);
+    puts("PASS idle standby with no consumers, independent wake retry and cancellation during screen-off");
     atomic_store(&block_imu, true); app_telemetry_set_interest(APP_TELEMETRY_IMU | APP_TELEMETRY_BAROMETER); await(&imu_inside);
     pthread_t waiter; assert(!pthread_create(&waiter, NULL, quiesce_task, NULL));
     vTaskDelay(60); assert(!atomic_load(&quiesce_done) && atomic_load(&imu_inside));
@@ -406,10 +443,15 @@ int main(void)
     app_telemetry_get(&snap); assert(snap.imu_error == ESP_OK && snap.barometer_error == ESP_ERR_NOT_FINISHED);
     puts("PASS active IMU samples at 20ms cadence, uninterested sensors remain idle and resume invalidates old samples");
 
+    app_telemetry_set_interest(APP_TELEMETRY_IMU | APP_TELEMETRY_BAROMETER);
+    vTaskDelay(120);
+    assert(!atomic_load(&baro_parked));
     atomic_store(&no_new_imu_frame, true);
     app_telemetry_set_consumer(observe_background);
     app_telemetry_set_interest(APP_TELEMETRY_IMU_GAME);
     vTaskDelay(50);
+    assert(atomic_load(&baro_parked));
+    puts("PASS pressure to game parks the barometer before the fast stream instead of after the entire game");
     app_telemetry_get(&snap);
     assert(snap.imu_error == ESP_ERR_NOT_FINISHED);
     atomic_store(&no_new_imu_frame, false);

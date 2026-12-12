@@ -1,0 +1,6 @@
+# Apply after sdkconfig.defaults using a fresh SDKCONFIG and build directory.
+# Only external Flash capacity changes. The board still needs 32 MiB PSRAM.
+# CONFIG_ESPTOOLPY_FLASHSIZE_64MB is not set
+CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.32mb.csv"
+CONFIG_SPI_FLASH_SUPPORT_GD_CHIP=y

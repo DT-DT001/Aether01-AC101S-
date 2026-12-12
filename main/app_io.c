@@ -50,7 +50,7 @@ struct app_io {
     aether_audio_player_handle_t audio;
     aether_video_player_handle_t video;
     aether_nes_handle_t nes;
-    QueueHandle_t requests, results, saves, latest_save;
+    QueueHandle_t requests, results, saves, latest_save, wake;
     QueueHandle_t usb_requests;
     SemaphoreHandle_t usb_control;
     atomic_uint usb_id;
@@ -150,13 +150,16 @@ static esp_err_t scan_directory(app_io_handle_t io, const char *directory,
             !aether_media_fs_available(&io->media_lease)) { error = ESP_ERR_INVALID_STATE; break; }
         if ((++scanned & 31U) == 0) vTaskDelay(1);
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..") || copy_temporary_name(entry->d_name)) continue;
+        /* Media catalogs never include directories. Reject unrelated names
+         * before a FAT lookup, especially on a busy card with many photos. */
+        if (!matches(entry->d_name, filter)) continue;
         app_io_entry_t item = {0};
         int length = snprintf(item.path, sizeof(item.path), "%s/%s", directory, entry->d_name);
         if (length < 0 || (size_t)length >= sizeof(item.path)) { r->truncated = true; continue; }
         struct stat info;
         if (stat(item.path, &info)) continue;
         item.directory = S_ISDIR(info.st_mode);
-        if (item.directory ? filter != APP_IO_FILES : !matches(entry->d_name, filter)) continue;
+        if (item.directory && filter != APP_IO_FILES) continue;
         item.size = item.directory ? 0 : (uint64_t)info.st_size;
         item.modified_s = modified_seconds(&info);
         error = append_catalog_entry(r, capacity, CATALOG_MAX, &item);
@@ -1039,6 +1042,22 @@ static void perform_queued_request(app_io_handle_t io, const io_request_t *reque
     } else app_io_result_free(&r);
 }
 
+/* All queues share one latched wakeup. Keep it separate from task notifications
+ * used by peripheral drivers while this worker is inside blocking filesystem IO.
+ * Publish the token only after the request or control flag is visible. */
+static void wake_io(app_io_handle_t io)
+{
+    const uint8_t token = 1;
+    (void)xQueueOverwrite(io->wake, &token);
+}
+
+static void wait_for_work(app_io_handle_t io)
+{
+    uint8_t token;
+    const TickType_t timeout = pdMS_TO_TICKS(app_io_bookmark_pending(io) ? 50 : 500);
+    (void)xQueueReceive(io->wake, &token, timeout);
+}
+
 static void io_task(void *argument)
 {
     app_io_handle_t io = argument;
@@ -1051,10 +1070,9 @@ static void io_task(void *argument)
         }
         drain_bookmarks(io);
         io_request_t request;
-        if (xQueueReceive(io->requests, &request, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (xQueueReceive(io->requests, &request, 0) == pdTRUE) {
             perform_queued_request(io, &request);
-        }
-        drain_bookmarks(io);
+        } else wait_for_work(io);
     }
 }
 
@@ -1083,16 +1101,18 @@ esp_err_t app_io_start(aether_storage_handle_t storage, aether_audio_player_hand
     if (io->bookmark_init_error != ESP_OK)
         ESP_LOGW("app_io", "reader bookmarks unavailable: %s", esp_err_to_name(io->bookmark_init_error));
     io->requests = xQueueCreate(1, sizeof(io_request_t));
+    io->wake = xQueueCreate(1, sizeof(uint8_t));
     io->results = xQueueCreate(1, sizeof(app_io_result_t));
     io->saves = xQueueCreate(8, sizeof(io_save_t));
     io->latest_save = xQueueCreate(1, sizeof(io_save_t));
     io->usb_requests = xQueueCreate(1, sizeof(io_usb_t));
     io->quiesce_requests = xQueueCreate(1, sizeof(io_quiesce_t));
     io->usb_control = xSemaphoreCreateMutex();
-    if (!io->requests || !io->results || !io->saves || !io->latest_save ||
+    if (!io->requests || !io->wake || !io->results || !io->saves || !io->latest_save ||
         !io->usb_requests || !io->quiesce_requests || !io->usb_control ||
         xTaskCreate(io_task, "app_io", 6144, io, 3, NULL) != pdPASS) {
         if (io->requests) vQueueDelete(io->requests);
+        if (io->wake) vQueueDelete(io->wake);
         if (io->results) vQueueDelete(io->results);
         if (io->saves) vQueueDelete(io->saves);
         if (io->latest_save) vQueueDelete(io->latest_save);
@@ -1114,17 +1134,21 @@ esp_err_t app_io_submit_request(app_io_handle_t io, const app_io_request_t *q)
         if (!safe_path(q->path)) return ESP_ERR_INVALID_ARG;
         if (io->bookmark_init_error != ESP_OK) return io->bookmark_init_error;
         const io_save_t save = {.request = *q, .id = atomic_fetch_add(&io->save_id, 1) + 1U};
-        if (xQueueSend(io->saves, &save, 0) == pdTRUE) return ESP_OK;
         /* The current page's most recent location remains owned by the
          * worker even when normal saves are temporarily backlogged. */
-        return xQueueOverwrite(io->latest_save, &save) == pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
+        if (xQueueSend(io->saves, &save, 0) != pdTRUE &&
+            xQueueOverwrite(io->latest_save, &save) != pdTRUE) return ESP_ERR_NO_MEM;
+        wake_io(io);
+        return ESP_OK;
     }
     if (q->operation != APP_IO_READER_LOAD && app_io_usb_storage_blocked(io))
         return ESP_ERR_INVALID_STATE;
     atomic_store(&io->latest_generation, q->generation);
     uint32_t id = atomic_fetch_add(&io->latest_id, 1) + 1;
     const io_request_t queued = {.request = *q, .id = id};
-    return xQueueOverwrite(io->requests, &queued) == pdTRUE ? ESP_OK : ESP_FAIL;
+    if (xQueueOverwrite(io->requests, &queued) != pdTRUE) return ESP_FAIL;
+    wake_io(io);
+    return ESP_OK;
 }
 
 void app_io_submit(app_io_handle_t io, app_io_operation_t operation, uint32_t generation)
@@ -1148,6 +1172,7 @@ esp_err_t app_io_release_media(app_io_handle_t io)
     if (io->audio) (void)aether_audio_player_release_session(io->audio);
     atomic_store(&io->media_release_error, ESP_OK);
     atomic_fetch_add(&io->media_release_requested, 1U);
+    wake_io(io);
     return ESP_OK;
 }
 esp_err_t app_io_media_release_status(app_io_handle_t io, bool *pending, esp_err_t *error)
@@ -1214,6 +1239,7 @@ static esp_err_t usb_submit(app_io_handle_t io, bool enabled, bool confirmed, ui
         atomic_store(&io->usb_error, old_error);
     }
     xSemaphoreGive(io->usb_control);
+    if (accepted) wake_io(io);
     return accepted ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -1280,6 +1306,7 @@ esp_err_t app_io_quiesce_wait(app_io_handle_t io, uint32_t timeout_ms)
     const bool accepted = xQueueOverwrite(io->quiesce_requests, &request) == pdTRUE;
     xSemaphoreGive(io->usb_control);
     if (!accepted) return ESP_ERR_NO_MEM;
+    wake_io(io);
     for (;;) {
         if (!atomic_load(&io->quiesce_requested) || atomic_load(&io->quiesce_id) != id)
             return ESP_ERR_INVALID_STATE;
@@ -1300,6 +1327,7 @@ esp_err_t app_io_resume(app_io_handle_t io)
      * call has ended, then releases the gate. New media never races old stops. */
     atomic_store(&io->resume_requested, true);
     xSemaphoreGive(io->usb_control);
+    wake_io(io);
     return ESP_OK;
 }
 

@@ -6,8 +6,12 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 #define QMI8658_REG_WHO_AM_I 0x00
+#define QMI8658_REG_REVISION 0x01
 #define QMI8658_REG_CTRL1    0x02
 #define QMI8658_REG_CTRL2    0x03
 #define QMI8658_REG_CTRL3    0x04
@@ -20,6 +24,16 @@
 #define QMI8658_FAST_TIMEOUT_MS 12
 #define QMI8658_CHIP_ID      0x05
 #define QMI8658_TIMEOUT_MS   100
+
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+#define QMI8658_REG_CTRL9        0x0A
+#define QMI8658_REG_CAL1_L       0x0B
+#define QMI8658_REG_STATUSINT    0x2D
+#define QMI8658_CMD_SET_RPU      0x11
+#define QMI8658_CMD_DONE         0x80
+#define QMI8658_RPU_I2C_DISABLE  0x08
+#define QMI8658_CMD_TIMEOUT_MS   50
+#endif
 
 /* Conservative application thresholds for the 20ms telemetry sampling path.
  * An IMU alone cannot distinguish arbitrarily slow yaw from a small offset. */
@@ -39,7 +53,7 @@
 #define GYRO_STILL_MAX_GAP_MS       100U
 #define GYRO_BIAS_TIME_CONSTANT_MS  6000U
 
-static const char *TAG = "qmi8658a";
+static const char *TAG = "qmi8658";
 
 typedef struct {
     float bias[3];
@@ -55,6 +69,9 @@ typedef struct {
 struct qmi8658a_dev_t {
     i2c_master_dev_handle_t i2c_dev;
     bool restore_pending;
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+    bool restore_i2c_pullups;
+#endif
     uint8_t awake_ctrl1;
     uint8_t awake_ctrl7;
     uint32_t fresh_count;
@@ -74,9 +91,70 @@ static esp_err_t write_reg(qmi8658a_handle_t handle, uint8_t reg, uint8_t value)
     return i2c_master_transmit(handle->i2c_dev, data, sizeof(data), QMI8658_TIMEOUT_MS);
 }
 
+static esp_err_t write_verify(qmi8658a_handle_t handle, uint8_t reg, uint8_t value,
+                              uint8_t mask)
+{
+    ESP_RETURN_ON_ERROR(write_reg(handle, reg, value), TAG, "write configuration");
+    uint8_t actual = 0;
+    ESP_RETURN_ON_ERROR(read_regs(handle, reg, &actual, 1), TAG, "read configuration");
+    return (actual & mask) == (value & mask) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+static esp_err_t read_command_status(qmi8658a_handle_t handle, uint8_t *status)
+{
+    const uint8_t reg = QMI8658_REG_STATUSINT;
+    return i2c_master_transmit_receive(handle->i2c_dev, &reg, 1, status, 1, QMI8658_FAST_TIMEOUT_MS);
+}
+
+static esp_err_t write_command_byte(qmi8658a_handle_t handle, uint8_t reg, uint8_t value)
+{
+    const uint8_t data[] = {reg, value};
+    return i2c_master_transmit(handle->i2c_dev, data, sizeof(data), QMI8658_FAST_TIMEOUT_MS);
+}
+
+static esp_err_t wait_command_status(qmi8658a_handle_t handle, bool done)
+{
+    const TickType_t start = xTaskGetTickCount();
+    esp_err_t error;
+    do {
+        uint8_t status = 0;
+        error = read_command_status(handle, &status);
+        if (error == ESP_OK && !!(status & QMI8658_CMD_DONE) == done) return ESP_OK;
+        vTaskDelay(1);
+    } while (xTaskGetTickCount() - start < pdMS_TO_TICKS(QMI8658_CMD_TIMEOUT_MS));
+    return error == ESP_OK ? ESP_ERR_TIMEOUT : error;
+}
+
+static esp_err_t acknowledge_command(qmi8658a_handle_t handle)
+{
+    /* The write can reach the chip even when the I2C acknowledgement is lost. */
+    (void)write_command_byte(handle, QMI8658_REG_CTRL9, 0x00);
+    return wait_command_status(handle, false);
+}
+
+static esp_err_t set_i2c_pullups(qmi8658a_handle_t handle, bool enabled)
+{
+    uint8_t status = 0;
+    ESP_RETURN_ON_ERROR(read_command_status(handle, &status), TAG, "read CTRL9 status");
+    if (status & QMI8658_CMD_DONE) {
+        ESP_RETURN_ON_ERROR(acknowledge_command(handle), TAG, "clear prior CTRL9 completion");
+    }
+    ESP_RETURN_ON_ERROR(write_command_byte(handle, QMI8658_REG_CAL1_L,
+                                           enabled ? 0x00 : QMI8658_RPU_I2C_DISABLE),
+                        TAG, "write I2C pull-up selection");
+    (void)write_command_byte(handle, QMI8658_REG_CTRL9, QMI8658_CMD_SET_RPU);
+    ESP_RETURN_ON_ERROR(wait_command_status(handle, true), TAG, "wait for I2C pull-up command");
+    ESP_RETURN_ON_ERROR(acknowledge_command(handle), TAG, "acknowledge I2C pull-up command");
+    ESP_LOGI(TAG, "CTRL9 acknowledged: SDA/SCL internal pull-ups %s", enabled ? "enabled" : "disabled");
+    return ESP_OK;
+}
+#endif
+
 esp_err_t qmi8658a_new(i2c_master_bus_handle_t bus, qmi8658a_handle_t *out_handle)
 {
     ESP_RETURN_ON_FALSE(bus && out_handle, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    *out_handle = NULL;
     qmi8658a_handle_t handle = calloc(1, sizeof(*handle));
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_NO_MEM, TAG, "no memory");
 
@@ -100,20 +178,35 @@ esp_err_t qmi8658a_new(i2c_master_bus_handle_t bus, qmi8658a_handle_t *out_handl
         return ret == ESP_OK ? ESP_ERR_INVALID_RESPONSE : ret;
     }
 
-    /* Auto-increment, accel +/-4 g and gyro +/-512 dps. ODR code 5 is
-     * nominally 250 Hz; the effective rate is 224.2 Hz in 6-DoF mode. */
+    /* A and B publish the same WHO_AM_I, revision and raw-sample layout. */
+    uint8_t revision = 0;
+    ESP_GOTO_ON_ERROR(read_regs(handle, QMI8658_REG_REVISION, &revision, 1), fail, TAG, "read revision");
+    /* Auto-increment and little endian. Both variants use +/-4 g,
+     * +/-512 dps and 224.2 Hz in 6-DoF mode with ODR code 5. */
     ESP_GOTO_ON_ERROR(write_reg(handle, QMI8658_REG_CTRL1, 0x40), fail, TAG, "CTRL1");
     /* The IC remains powered across MCU software shutdown/reset. Wake its
      * oscillator before configuration, then stop an earlier sensor session. */
     vTaskDelay(pdMS_TO_TICKS(20));
-    ESP_GOTO_ON_ERROR(write_reg(handle, QMI8658_REG_CTRL7, 0x00), fail, TAG, "disable retained session");
+    ESP_GOTO_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL7, 0x00, 0x13),
+                      fail, TAG, "disable retained session");
     vTaskDelay(pdMS_TO_TICKS(20));
-    ESP_GOTO_ON_ERROR(write_reg(handle, QMI8658_REG_CTRL2, 0x15), fail, TAG, "CTRL2");
-    ESP_GOTO_ON_ERROR(write_reg(handle, QMI8658_REG_CTRL3, 0x55), fail, TAG, "CTRL3");
-    ESP_GOTO_ON_ERROR(write_reg(handle, QMI8658_REG_CTRL5, 0x11), fail, TAG, "CTRL5");
-    ESP_GOTO_ON_ERROR(write_reg(handle, QMI8658_REG_CTRL7, 0x03), fail, TAG, "CTRL7");
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+    /* The RTC LDO can retain the previous shutdown's pull-up configuration. */
+    ESP_GOTO_ON_ERROR(set_i2c_pullups(handle, true), fail, TAG, "restore default I2C pull-ups at boot");
+#endif
+    uint8_t interface = 0;
+    ESP_GOTO_ON_ERROR(read_regs(handle, QMI8658_REG_CTRL1, &interface, 1), fail, TAG, "verify CTRL1");
+    if ((interface & 0xE1) != 0x40) {
+        ret = ESP_ERR_INVALID_RESPONSE;
+        goto fail;
+    }
+    ESP_GOTO_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL2, 0x15, 0xFF), fail, TAG, "CTRL2");
+    ESP_GOTO_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL3, 0x55, 0xFF), fail, TAG, "CTRL3");
+    ESP_GOTO_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL5, 0x11, 0x77), fail, TAG, "CTRL5");
+    ESP_GOTO_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL7, 0x03, 0x13), fail, TAG, "CTRL7");
 
-    ESP_LOGI(TAG, "QMI8658A detected at 0x%02X", QMI8658A_I2C_ADDRESS);
+    ESP_LOGI(TAG, "QMI8658 A/B shared protocol at 0x%02X, ID=0x%02X revision=0x%02X",
+             QMI8658A_I2C_ADDRESS, chip_id, revision);
     *out_handle = handle;
     return ESP_OK;
 
@@ -349,21 +442,18 @@ esp_err_t qmi8658a_read_fresh(qmi8658a_handle_t handle, qmi8658a_sample_t *sampl
     return ESP_ERR_NOT_FINISHED;
 }
 
-static esp_err_t write_verify(qmi8658a_handle_t handle, uint8_t reg, uint8_t value,
-                               uint8_t mask)
-{
-    ESP_RETURN_ON_ERROR(write_reg(handle, reg, value), TAG, "write power mode");
-    uint8_t actual = 0;
-    ESP_RETURN_ON_ERROR(read_regs(handle, reg, &actual, 1), TAG, "read power mode");
-    return (actual & mask) == (value & mask) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
-}
-
-esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t handle, bool sleep)
+static esp_err_t set_sleep(qmi8658a_handle_t handle, bool sleep, bool disable_i2c_pullups)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "invalid handle");
+#ifndef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+    (void)disable_i2c_pullups;
+#endif
     if (sleep) {
         break_stationary_window(&handle->gyro_calibration);
         handle->fresh_count_valid = false;
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+        const bool parked = handle->restore_pending;
+#endif
         if (!handle->restore_pending) {
             uint8_t ctrl1 = 0, ctrl7 = 0;
             ESP_RETURN_ON_ERROR(read_regs(handle, QMI8658_REG_CTRL1, &ctrl1, 1), TAG, "save CTRL1");
@@ -378,12 +468,32 @@ esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t handle, bool sleep)
         /* Rev A section 7.3: sensor-off transition takes up to 2/ODR.
          * This driver's 6-DoF ODR is 224.2 Hz; 20 ms exceeds that interval. */
         vTaskDelay(pdMS_TO_TICKS(20));
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+        if (disable_i2c_pullups) {
+            /* Execute CTRL9 with the oscillator running and IRQ outputs masked,
+             * including when shutdown starts from ordinary screen standby. */
+            ESP_RETURN_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL1,
+                handle->awake_ctrl1 & (uint8_t)~0x19U, 0x19), TAG, "prepare CTRL9");
+            if (parked) vTaskDelay(pdMS_TO_TICKS(20));
+            handle->restore_i2c_pullups = true;
+            ESP_RETURN_ON_ERROR(set_i2c_pullups(handle, false), TAG, "disable internal I2C pull-ups");
+        }
+#endif
         /* Rev A section 7.1/Table31: retained-register Power Down, typical 6 uA.
          * Mask INT enables too, so the powered sensor leaves its IRQs high-Z. */
         return write_verify(handle, QMI8658_REG_CTRL1,
             (handle->awake_ctrl1 & (uint8_t)~0x18U) | 0x01, 0x19);
     }
     if (!handle->restore_pending) return ESP_OK;
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+    if (handle->restore_i2c_pullups) {
+        ESP_RETURN_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL1,
+            handle->awake_ctrl1 & (uint8_t)~0x19U, 0x19), TAG, "wake oscillator for CTRL9");
+        vTaskDelay(pdMS_TO_TICKS(20));
+        ESP_RETURN_ON_ERROR(set_i2c_pullups(handle, true), TAG, "restore internal I2C pull-ups");
+        handle->restore_i2c_pullups = false;
+    }
+#endif
     ESP_RETURN_ON_ERROR(write_verify(handle, QMI8658_REG_CTRL1,
         handle->awake_ctrl1, 0xFF), TAG, "restore oscillator/interface");
     /* Rev A 7.3: leaving Power Down needs at most 15 ms before reconfiguration. */
@@ -395,4 +505,17 @@ esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t handle, bool sleep)
     vTaskDelay(pdMS_TO_TICKS(200));
     handle->restore_pending = false;
     return ESP_OK;
+}
+
+esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t handle, bool sleep)
+{
+    return set_sleep(handle, sleep, false);
+}
+
+esp_err_t qmi8658a_prepare_power_off(qmi8658a_handle_t handle, bool disable_i2c_pullups)
+{
+#ifndef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+    if (disable_i2c_pullups) return ESP_ERR_NOT_SUPPORTED;
+#endif
+    return set_sleep(handle, true, disable_i2c_pullups);
 }

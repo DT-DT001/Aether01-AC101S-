@@ -10,7 +10,8 @@
 #include "../../components/aether_bluetooth/aether_bluetooth.c"
 #include "nvs.h"
 
-struct test_queue { pthread_mutex_t lock; unsigned capacity,count,head;size_t size;unsigned char *data; };
+struct test_queue { pthread_mutex_t lock; pthread_cond_t ready; unsigned capacity,count,head;size_t size;unsigned char *data; };
+static atomic_uint idle_waits;
 static pthread_t manager_thread;
 static unsigned controller_inits,controller_enables,controller_disables,host_inits,host_deinits;
 static unsigned controller_init_attempts;
@@ -54,11 +55,24 @@ SemaphoreHandle_t xSemaphoreCreateMutex(void){pthread_mutex_t*m=malloc(sizeof(*m
 BaseType_t xSemaphoreTake(SemaphoreHandle_t m,TickType_t ticks){int64_t end=esp_timer_get_time()+(int64_t)ticks*1000;do{if(!pthread_mutex_trylock(m))return pdTRUE;if(m==atomic_load(&watched_producer))atomic_store(&start_waiting,true);vTaskDelay(1);}while(esp_timer_get_time()<end);return pdFALSE;}
 BaseType_t xSemaphoreGive(SemaphoreHandle_t m){return pthread_mutex_unlock(m)==0?pdTRUE:pdFALSE;}
 void vSemaphoreDelete(SemaphoreHandle_t m){pthread_mutex_destroy(m);free(m);}
-QueueHandle_t xQueueCreate(unsigned count,size_t size){QueueHandle_t q=calloc(1,sizeof(*q));assert(q);q->capacity=count;q->size=size;q->data=calloc(count,size);assert(q->data);pthread_mutex_init(&q->lock,NULL);return q;}
-BaseType_t xQueueSend(QueueHandle_t q,const void*value,TickType_t wait){assert(!wait);pthread_mutex_lock(&q->lock);bool ok=q->count<q->capacity;if(ok){memcpy(q->data+((q->head+q->count)%q->capacity)*q->size,value,q->size);++q->count;}pthread_mutex_unlock(&q->lock);return ok;}
-BaseType_t xQueueReceive(QueueHandle_t q,void*value,TickType_t wait){assert(!wait);pthread_mutex_lock(&q->lock);bool ok=q->count;if(ok){memcpy(value,q->data+q->head*q->size,q->size);q->head=(q->head+1)%q->capacity;--q->count;}pthread_mutex_unlock(&q->lock);return ok;}
+QueueHandle_t xQueueCreate(unsigned count,size_t size){QueueHandle_t q=calloc(1,sizeof(*q));assert(q);q->capacity=count;q->size=size;q->data=calloc(count,size);assert(q->data);pthread_mutex_init(&q->lock,NULL);pthread_cond_init(&q->ready,NULL);return q;}
+BaseType_t xQueueSend(QueueHandle_t q,const void*value,TickType_t wait){assert(!wait);pthread_mutex_lock(&q->lock);bool ok=q->count<q->capacity;if(ok){memcpy(q->data+((q->head+q->count)%q->capacity)*q->size,value,q->size);++q->count;pthread_cond_signal(&q->ready);}pthread_mutex_unlock(&q->lock);return ok;}
+BaseType_t xQueueReceive(QueueHandle_t q,void*value,TickType_t wait)
+{
+    assert(!wait || wait==portMAX_DELAY);
+    pthread_mutex_lock(&q->lock);
+    while(wait && !q->count) { ++idle_waits; pthread_cond_wait(&q->ready,&q->lock); }
+    bool ok=q->count;
+    if(ok) {
+        memcpy(value,q->data+q->head*q->size,q->size);
+        q->head=(q->head+1)%q->capacity;
+        --q->count;
+    }
+    pthread_mutex_unlock(&q->lock);
+    return ok;
+}
 BaseType_t xQueueReset(QueueHandle_t q){pthread_mutex_lock(&q->lock);q->head=q->count=0;pthread_mutex_unlock(&q->lock);return pdPASS;}
-void vQueueDelete(QueueHandle_t q){pthread_mutex_destroy(&q->lock);free(q->data);free(q);}
+void vQueueDelete(QueueHandle_t q){pthread_cond_destroy(&q->ready);pthread_mutex_destroy(&q->lock);free(q->data);free(q);}
 void *heap_caps_calloc(size_t count,size_t size,unsigned caps){assert(caps==3);return fail_fifo?NULL:calloc(count,size);}
 size_t heap_caps_get_free_size(unsigned caps){assert(caps==(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA|MALLOC_CAP_8BIT));atomic_fetch_add(&dma_queries,1);return atomic_load(&dma_available);}
 size_t heap_caps_get_largest_free_block(unsigned caps){assert(caps==(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA|MALLOC_CAP_8BIT));atomic_fetch_add(&dma_queries,1);return atomic_load(&dma_largest);}
@@ -430,6 +444,53 @@ static void complete_profile_deinit(aether_bluetooth_handle_t h)
     wait_state(h,AETHER_BT_OFF);
     assert(!h->fifo && !host_up && !radio_up && controller_up && !h->connecting);
 }
+static void session_checks(aether_bluetooth_handle_t h)
+{
+    assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);
+    wait_state(h,AETHER_BT_IDLE);
+    const command_t stale={.session=h->audio_session,.kind=CMD_CONNECT,.address={2}};
+    discover_one(h);
+    esp_a2d_cb_param_t p={0};
+    p.audio_cfg.remote_bda[0]=2;
+    p.audio_cfg.mcc.type=ESP_A2D_MCT_SBC;
+    a2dp(ESP_A2D_AUDIO_CFG_EVT,&p);
+    memset(&p,0,sizeof(p));
+    p.conn_stat.remote_bda[0]=2;
+    p.conn_stat.state=ESP_A2D_CONNECTION_STATE_CONNECTED;
+    a2dp(ESP_A2D_CONNECTION_STATE_EVT,&p);
+    p.conn_stat.state=ESP_A2D_CONNECTION_STATE_DISCONNECTED;
+    a2dp(ESP_A2D_CONNECTION_STATE_EVT,&p);
+    aether_bluetooth_status_t s=wait_state(h,AETHER_BT_CONNECTED);
+    assert(s.connected && s.sample_rate==negotiated_rate && s.peer.address[0]==1);
+    ac101s_audio_sink_t sink;
+    assert(aether_bluetooth_get_sink(h,&sink)==ESP_OK && sink.start(h)==ESP_OK);
+    memset(&p,0,sizeof(p));
+    p.audio_cfg.remote_bda[0]=1;
+    p.audio_cfg.mcc.type=ESP_A2D_MCT_SBC;
+    a2dp(ESP_A2D_AUDIO_CFG_EVT,&p);
+    assert(!sink.connected(h) && !atomic_load(&h->media_requested));
+    assert(aether_bluetooth_disconnect(h)==ESP_OK);
+    wait_state(h,AETHER_BT_IDLE);
+    esp_avrc_tg_cb_param_t action={.psth_cmd.key_code=ESP_AVRC_PT_CMD_PLAY};
+    tg(ESP_AVRC_TG_PASSTHROUGH_CMD_EVT,&action);
+    aether_bluetooth_remote_event_t event;
+    assert(!aether_bluetooth_poll_remote(h,&event));
+    const unsigned waits=idle_waits;
+    assert(aether_bluetooth_set_enabled(h,false)==ESP_OK);
+    assert(wait_state(h,AETHER_BT_OFF).device_count==0);
+    for(unsigned i=0;i<1000 && idle_waits==waits;++i) vTaskDelay(1);
+    assert(idle_waits>waits);
+    assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);
+    wait_state(h,AETHER_BT_IDLE);
+    const unsigned calls=connect_calls;
+    assert(xQueueSend(h->commands,&stale,0)==pdTRUE);
+    assert(aether_bluetooth_scan(h)==ESP_OK);
+    wait_state(h,AETHER_BT_SCANNING);
+    assert(connect_calls==calls);
+    assert(aether_bluetooth_set_enabled(h,false)==ESP_OK);
+    wait_state(h,AETHER_BT_OFF);
+    puts("Bluetooth session: unrelated headset callbacks, bad codec and retired commands fenced; disabled owner blocks and wakes on demand");
+}
 static void cancellation_ownership_checks(aether_bluetooth_handle_t h)
 {
     assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);wait_state(h,AETHER_BT_IDLE);
@@ -504,7 +565,13 @@ int main(void)
     fail_manager_task=false;
     atomic_store(&dma_available,64U*1024U-1);
     atomic_store(&dma_largest,32U*1024U);
-    assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);wait_budget_rejected(h);
+    assert(aether_radio_begin_startup());
+    assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);
+    wait_state(h,AETHER_BT_STARTING);
+    vTaskDelay(50);
+    assert(!atomic_load(&dma_queries));
+    aether_radio_end_startup();
+    wait_budget_rejected(h);
     atomic_store(&dma_available,128U*1024U);
     atomic_store(&dma_largest,24U*1024U-1);
     assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);wait_budget_rejected(h);
@@ -523,6 +590,7 @@ int main(void)
     puts("Bluetooth first-init DMA admission: low total/fragmented reject without SDK calls or busy retry; recovered retry and retained-controller re-enable passed");
     hid_ownership_checks(h);
     connection_checks(h);
+    session_checks(h);
     cancellation_ownership_checks(h);
     fail_fifo=true;assert(aether_bluetooth_set_enabled(h,true)==ESP_OK);vTaskDelay(50);aether_bluetooth_status_t s;aether_bluetooth_get_status(h,&s);assert(!s.enabled&&s.last_error==ESP_ERR_NO_MEM);fail_fifo=false;
     /* Every startup stage fails once, then a complete retry must succeed. */

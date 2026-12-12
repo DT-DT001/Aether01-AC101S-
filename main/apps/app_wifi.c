@@ -18,6 +18,12 @@ typedef struct {
     bool notice;
     uint8_t count;
 } wifi_page_t;
+static wifi_page_t *event_page(lv_event_t *event)
+{
+    app_ui_t *ui=lv_event_get_user_data(event);
+    lv_obj_t *target=lv_event_get_current_target_obj(event);
+    return ui && target && lv_obj_get_screen(target)==ui->screen ? ui->page_context : NULL;
+}
 static void availability(lv_obj_t *object,bool enabled)
 { if(enabled) lv_obj_remove_state(object,LV_STATE_DISABLED); else lv_obj_add_state(object,LV_STATE_DISABLED); }
 static void show_error(wifi_page_t *p,esp_err_t error)
@@ -44,7 +50,7 @@ static void submit(wifi_page_t *p)
 }
 static void password_event(lv_event_t *event)
 {
-    app_ui_t *ui=lv_event_get_user_data(event); wifi_page_t *p=ui ? ui->page_context : NULL;
+    wifi_page_t *p=event_page(event);
     if(!p) return;
     intptr_t kind=(intptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
     if(lv_event_get_code(event)==LV_EVENT_READY || kind==1) submit(p);
@@ -109,9 +115,16 @@ static void password_dialog(wifi_page_t *p)
 }
 static void selected(lv_event_t *event)
 {
-    app_ui_t *ui=lv_event_get_user_data(event); wifi_page_t *p=ui ? ui->page_context : NULL;
+    wifi_page_t *p=event_page(event);
     size_t index=(size_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
     if(!p || index>=p->count || !p->aps[index].supported) return;
+    /* A scan can finish between the last LVGL refresh and this click. Do
+     * not display credentials for a row from a retired scan or session. */
+    aether_wifi_status_t s;
+    if(aether_wifi_get_status(p->wifi,&s)!=ESP_OK || s.peer_radio || !s.enabled ||
+       s.scanning || s.scan_generation!=p->generation || index>=s.ap_count ||
+       s.state==AETHER_WIFI_STARTING || s.state==AETHER_WIFI_CONNECTING ||
+       s.state==AETHER_WIFI_DISCONNECTING) return;
     p->selected=p->aps[index]; password_dialog(p);
 }
 static bool wifi_switch_on(const aether_wifi_status_t *status)
@@ -121,7 +134,7 @@ static bool wifi_switch_on(const aether_wifi_status_t *status)
 }
 static void action(lv_event_t *event)
 {
-    app_ui_t *ui=lv_event_get_user_data(event); wifi_page_t *p=ui ? ui->page_context : NULL;
+    wifi_page_t *p=event_page(event);
     if(!p || !p->wifi) return;
     intptr_t kind=(intptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
     aether_wifi_status_t status; if(aether_wifi_get_status(p->wifi,&status)!=ESP_OK) return;
@@ -165,9 +178,11 @@ static void update(lv_timer_t *timer)
     else if(s.retry_count && s.enabled) app_ui_label_fmt(p->detail,"重试 %u/5",s.retry_count);
     else app_ui_label_text(p->detail,s.saved_network ? "已保存网络" : "");
     app_ui_label_text(p->toggle_label,wifi_switch_on(&s) ? "关闭 Wi-Fi" : "开启 Wi-Fi");
-    bool ready=!s.peer_radio && s.enabled && s.state!=AETHER_WIFI_STARTING &&
-               s.state!=AETHER_WIFI_CONNECTING && s.state!=AETHER_WIFI_DISCONNECTING;
-    availability(p->scan,ready && !s.scanning);
+    /* A remembered AP may be out of range. Let the owner cancel its retries
+     * for an explicit scan without making the user forget that network. */
+    const bool ready=!s.peer_radio && s.enabled && !s.scanning &&
+                     s.state!=AETHER_WIFI_STARTING && s.state!=AETHER_WIFI_DISCONNECTING;
+    availability(p->scan,ready);
     availability(p->disconnect,!s.peer_radio && (s.connected || s.state==AETHER_WIFI_CONNECTING));
     availability(p->forget,!s.peer_radio && s.saved_network);
     if(s.preference_error!=ESP_OK) app_ui_label_fmt(p->message,"Wi-Fi 开关设置：%s",esp_err_to_name(s.preference_error));
@@ -194,7 +209,7 @@ static void update(lv_timer_t *timer)
             lv_obj_remove_flag(p->rows[i],LV_OBJ_FLAG_HIDDEN);
         }
     }
-    for(unsigned i=0;i<p->count;++i) availability(p->rows[i],ready && !s.scanning && p->aps[i].supported);
+    for(unsigned i=0;i<p->count;++i) availability(p->rows[i],ready && s.state!=AETHER_WIFI_CONNECTING && p->aps[i].supported);
 }
 static void cleanup(app_ui_t *ui)
 { wifi_page_t *p=ui->page_context; if(p) close_password(p); free(p); ui->page_context=NULL; }

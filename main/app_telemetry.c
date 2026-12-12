@@ -18,6 +18,7 @@
 #define MEASUREMENT_RTC_TIMEOUT_MS 8
 #define GAME_IMU_PERIOD_MS 10U
 #define IMU_INTEREST (APP_TELEMETRY_IMU | APP_TELEMETRY_IMU_GAME)
+#define SENSOR_MASK (APP_TELEMETRY_IMU | APP_TELEMETRY_BAROMETER)
 enum {
     GYRO_COUNTDOWN_MS = 2000U,
     GYRO_SAMPLE_MS = 5000U,
@@ -116,7 +117,7 @@ esp_err_t app_telemetry_gyro_calibration_begin(void)
     const uint32_t deadline = uptime_ms() + GYRO_COUNTDOWN_MS;
     portENTER_CRITICAL(&s_lock);
     esp_err_t error = ESP_OK;
-    if (!s_started || s_quiesce_requested || gyro_calibration_active(s_gyro_calibration.phase))
+    if (!s_started || s_screen_suspended || s_quiesce_requested || gyro_calibration_active(s_gyro_calibration.phase))
         error = ESP_ERR_INVALID_STATE;
     else if (!s_imu_available)
         error = ESP_ERR_NOT_SUPPORTED;
@@ -223,6 +224,8 @@ void app_telemetry_set_screen_suspended(bool suspended)
     portENTER_CRITICAL(&s_lock);
     if (s_screen_suspended != suspended) {
         s_screen_suspended = suspended;
+        if (suspended && gyro_calibration_cancellable(s_gyro_calibration.phase))
+            finish_gyro_calibration_locked(APP_GYRO_CAL_CANCELLED, ESP_OK);
         ++s_interest_generation;
         s_snapshot.imu_error = ESP_ERR_NOT_FINISHED;
         s_snapshot.barometer_error = ESP_ERR_NOT_FINISHED;
@@ -370,24 +373,50 @@ static bool collect_gyro_sample(qmi8658a_handle_t imu, gyro_calibration_job_t *j
     return error == ESP_OK;
 }
 
-static void update_sensor_sleep(aether_board_t *board, bool suspended,
+/* The worker owns both devices until the shutdown coordinator receives its
+ * quiesce acknowledgement. Keep a short grace period across page switches:
+ * restarting a parked IMU costs 220 ms. Never stall a fast motion stream
+ * just to put the barometer to sleep. */
+static uint32_t sensor_sleep_target(uint32_t now, bool suspended, uint32_t interest,
+                                    bool warm, bool calibration, bool measuring,
+                                    uint32_t *imu_until, uint32_t *baro_until)
+{
+    if (suspended) {
+        *imu_until = *baro_until = now;
+        return SENSOR_MASK;
+    }
+    if (warm || calibration || measuring || (interest & IMU_INTEREST)) *imu_until = now + 2000U;
+    if (interest & APP_TELEMETRY_BAROMETER) *baro_until = now + 1000U;
+    /* Close the previous pressure page's grace window before the first
+     * fast sample. Standby takes 20 ms and must never split a motion burst. */
+    else if (measuring || (interest & APP_TELEMETRY_IMU_GAME)) *baro_until = now;
+    /* Advance expired deadlines too, so a device left on for more than
+     * half of a 32-bit timer period cannot spontaneously wake a sensor. */
+    if ((int32_t)(now - *imu_until) >= 0) *imu_until = now;
+    if ((int32_t)(now - *baro_until) >= 0) *baro_until = now;
+    return (now == *imu_until ? APP_TELEMETRY_IMU : 0) |
+           (now == *baro_until ? APP_TELEMETRY_BAROMETER : 0);
+}
+
+static void update_sensor_sleep(aether_board_t *board, uint32_t target, bool fast,
                                 uint32_t *sleeping, uint32_t *uncertain)
 {
-    const uint32_t target = suspended ? APP_TELEMETRY_IMU | APP_TELEMETRY_BAROMETER : 0;
-    const uint32_t changed = (*sleeping ^ target) | *uncertain;
+    const uint32_t available = (board->imu_ready ? APP_TELEMETRY_IMU : 0) |
+                               (board->barometer_ready ? APP_TELEMETRY_BAROMETER : 0);
+    const uint32_t changed = ((*sleeping ^ target) | *uncertain) & available;
     uint32_t verified = 0;
-    if (board->imu_ready && (changed & APP_TELEMETRY_IMU) &&
-        qmi8658a_set_sleep(board->imu, suspended) == ESP_OK)
+    if ((changed & APP_TELEMETRY_IMU) &&
+        qmi8658a_set_sleep(board->imu, (target & APP_TELEMETRY_IMU) != 0) == ESP_OK)
         verified |= APP_TELEMETRY_IMU;
-    if (board->barometer_ready && (changed & APP_TELEMETRY_BAROMETER) &&
-        dps368_set_sleep(board->barometer, suspended) == ESP_OK)
+    if (!fast && (changed & APP_TELEMETRY_BAROMETER) &&
+        dps368_set_sleep(board->barometer, (target & APP_TELEMETRY_BAROMETER) != 0) == ESP_OK)
         verified |= APP_TELEMETRY_BAROMETER;
     *sleeping = (*sleeping & ~verified) | (target & verified);
     /* A failed readback can follow a successful write. Retry on the next
      * transition even if the recorded mode already matches its destination. */
     *uncertain = changed & ~verified;
-    if (verified) ESP_LOGI("telemetry", "screen sensor power mode=%s verified=0x%x",
-                          suspended ? "standby" : "running", (unsigned)verified);
+    if (verified) ESP_LOGI("telemetry", "sensor standby mask=0x%x verified=0x%x",
+                          (unsigned)*sleeping, (unsigned)verified);
 }
 
 static void telemetry_task(void *argument)
@@ -402,19 +431,22 @@ static void telemetry_task(void *argument)
     const uint32_t warm_until = uptime_ms() + 12000;
     bool warm_imu = s_warm_imu && board->imu_ready;
     bool previous_measurement = false;
+    bool previous_fast = false;
     bool previous_suspend = false;
     uint32_t sleeping_sensors = 0, uncertain_sensors = 0, sensor_retry_due = 0;
+    uint32_t imu_until = uptime_ms(), baro_until = imu_until, previous_target = 0;
     float pressures[3] = {0};
     unsigned pressure_count = 0, pressure_index = 0;
     unsigned imu_reads = 0, still_reads = 0;
     float raw_squared = 0, corrected_squared = 0;
     for (;;) {
-        const uint32_t now = uptime_ms();
+        uint32_t now = uptime_ms();
         portENTER_CRITICAL(&s_lock);
         /* This acknowledgement is published only between complete read batches.
          * Once observed by quiesce(), no sensor or RTC transaction remains live. */
         const bool paused = s_quiesce_requested;
         const bool suspended = s_screen_suspended;
+        const bool calibrating = gyro_calibration_active(s_gyro_calibration.phase);
         s_quiesced = paused;
         const uint32_t interest = s_interest;
         const uint32_t generation = s_interest_generation;
@@ -426,18 +458,28 @@ static void telemetry_task(void *argument)
         if (paused) {
             /* The shutdown coordinator now owns and verifies the sensors. */
             sleeping_sensors = 0;
-            uncertain_sensors = 0;
+            uncertain_sensors = SENSOR_MASK;
             sensor_retry_due = 0;
             pressure_count = pressure_index = 0;
             if (consumer) consumer(NULL);
             if (measurement_consumer) measurement_consumer(NULL);
             previous_measurement = false;
+            previous_fast = false;
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
         const bool suspension_changed = suspended != previous_suspend;
-        if (suspension_changed || (int32_t)(now - sensor_retry_due) >= 0) {
-            update_sensor_sleep(board, suspended, &sleeping_sensors, &uncertain_sensors);
+        const bool requested = !suspended && measurement_consumer &&
+            measurement_requested && measurement_requested();
+        const bool fast = requested || (!suspended && (interest & APP_TELEMETRY_IMU_GAME));
+        const uint32_t target = sensor_sleep_target(now, suspended, interest, warm_imu,
+            calibrating, requested, &imu_until, &baro_until);
+        if (suspension_changed || target != previous_target || fast != previous_fast ||
+            (uncertain_sensors && (int32_t)(now - sensor_retry_due) >= 0)) {
+            update_sensor_sleep(board, target, fast && previous_fast, &sleeping_sensors, &uncertain_sensors);
+            previous_fast = fast;
+            previous_target = target;
+            now = uptime_ms();
             sensor_retry_due = now + 250;
         }
         if (suspension_changed) {
@@ -448,8 +490,14 @@ static void telemetry_task(void *argument)
         }
         const uint32_t parked_sensors = sleeping_sensors | uncertain_sensors;
         const bool can_sample_imu = !suspended && !(parked_sensors & APP_TELEMETRY_IMU);
-        const bool measurement = can_sample_imu && measurement_consumer &&
-            measurement_requested && measurement_requested();
+        const bool measurement = can_sample_imu && requested;
+        if (requested && !can_sample_imu) measurement_consumer(NULL);
+        if (calibrating && !can_sample_imu && !suspended) {
+            portENTER_CRITICAL(&s_lock);
+            if (gyro_calibration_cancellable(s_gyro_calibration.phase))
+                finish_gyro_calibration_locked(APP_GYRO_CAL_FAILED, ESP_ERR_INVALID_STATE);
+            portEXIT_CRITICAL(&s_lock);
+        }
         const bool game_imu = can_sample_imu && (interest & APP_TELEMETRY_IMU_GAME);
         const unsigned fast_imu_ms = measurement ? MEASUREMENT_IMU_PERIOD_MS : game_imu ? GAME_IMU_PERIOD_MS : 0;
         /* Console writes and auxiliary application work can block longer
@@ -568,7 +616,8 @@ static void telemetry_task(void *argument)
         }
         portENTER_CRITICAL(&s_lock);
         next.gyro_calibrating = gyro_calibration_active(s_gyro_calibration.phase);
-        if (s_interest_generation == generation) {
+        const bool current = s_interest_generation == generation;
+        if (current) {
             s_snapshot = next;
         } else {
             /* RTC sampling is independent of page subscriptions. Repeated
@@ -578,7 +627,7 @@ static void telemetry_task(void *argument)
             s_snapshot.rtc_updated_ms = next.rtc_updated_ms;
         }
         portEXIT_CRITICAL(&s_lock);
-        if (consumer && !measurement) consumer(suspended ? NULL : &next);
+        if (consumer && !measurement) consumer(suspended || !current ? NULL : &next);
         if (!fast_imu_ms && (int32_t)(now - health_due) >= 0) {
             const uint32_t internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
             ESP_LOGI("health", "heap internal=%u min=%u largest=%u psram=%u telemetry_stack_min=%u dma=%u dma_min=%u dma_largest=%u",

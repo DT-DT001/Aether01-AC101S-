@@ -88,9 +88,18 @@ static void media_contain_ext_draw(lv_event_t *event)
     if (extent) *extent = 2;
 }
 
+/* LVGL may retire the previous screen after the next page is already live.
+ * Its reset/release events must never interpret the next page's context. */
+static app_ui_t *media_event_ui(lv_event_t *event)
+{
+    app_ui_t *ui = lv_event_get_user_data(event);
+    return ui && lv_obj_get_screen(lv_event_get_current_target_obj(event)) == ui->screen ? ui : NULL;
+}
+
 static void media_back(lv_event_t *event)
 {
-    (void)app_ui_go_back(lv_event_get_user_data(event));
+    app_ui_t *ui = media_event_ui(event);
+    if (ui) (void)app_ui_go_back(ui);
 }
 
 static lv_obj_t *media_button(lv_obj_t *parent, const char *text, int x, int y,
@@ -134,7 +143,10 @@ static void video_control_activity(lv_event_t *event)
 {
     lv_event_code_t code = lv_event_get_code(event);
     if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING || code == LV_EVENT_RELEASED ||
-        code == LV_EVENT_VALUE_CHANGED) video_activity(lv_event_get_user_data(event));
+        code == LV_EVENT_VALUE_CHANGED) {
+        app_ui_t *ui = media_event_ui(event);
+        if (ui) video_activity(ui);
+    }
 }
 
 static void video_background(lv_event_t *event)
@@ -248,7 +260,8 @@ static esp_err_t video_start(app_ui_t *ui)
 static void video_prepare(app_ui_t *ui);
 static void video_action_event(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event); video_page_t *page = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    video_page_t *page = ui ? ui->page_context : NULL;
     if (!page || ui->io_complete || !ui->app_path[0] || !ui->video_player) return;
     video_activity(ui);
     if (!ui->media_started) { if (page->preparation_required) video_prepare(ui); else video_start(ui); return; }
@@ -283,7 +296,8 @@ static void video_seek_event(lv_event_t *event)
     /* LV_EVENT_ALL includes draw/style events on each translucent video redraw. */
     if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_VALUE_CHANGED &&
         code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST && code != LV_EVENT_INDEV_RESET) return;
-    app_ui_t *ui = lv_event_get_user_data(event); video_page_t *page = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    video_page_t *page = ui ? ui->page_context : NULL;
     if (!page) return;
     if (code == LV_EVENT_INDEV_RESET) {
         if (page->dragging) page->seek_pending = false;
@@ -320,7 +334,8 @@ esp_err_t app_ui_video_probe_seek(app_ui_t *ui, uint32_t position_ms)
 
 static void video_volume_event(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event); video_page_t *page = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    video_page_t *page = ui ? ui->page_context : NULL;
     if (!page) return;
     video_activity(ui);
     const esp_err_t error = app_audio_system_set_volume((uint8_t)lv_slider_get_value(page->volume),
@@ -330,7 +345,9 @@ static void video_volume_event(lv_event_t *event)
 
 static void video_mute_event(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event); video_activity(ui);
+    app_ui_t *ui = media_event_ui(event);
+    if (!ui || !ui->page_context) return;
+    video_activity(ui);
     const esp_err_t error = app_audio_system_toggle_mute(true);
     if (error != ESP_OK) video_notice(ui, "静音切换失败", error);
 }
@@ -432,7 +449,8 @@ static void video_prepare(app_ui_t *ui)
 
 static void video_speed_event(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event); video_page_t *page = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    video_page_t *page = ui ? ui->page_context : NULL;
     if (!page || page->expanded_error || video_is_mp4(ui->app_path)) return;
     video_activity(ui);
     const uint32_t fps = ui->app_value == 0 ? 24 : ui->app_value == 24 ? 30 :
@@ -446,7 +464,8 @@ static void video_speed_event(lv_event_t *event)
 
 static void video_stop_event(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event); video_page_t *page = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    video_page_t *page = ui ? ui->page_context : NULL;
     if (!page || ui->io_complete) return;
     const esp_err_t error = aether_video_player_stop(ui->video_player);
     if (error != ESP_OK) { video_show_error(ui, "停止失败", error, NULL); return; }
@@ -464,12 +483,12 @@ void app_open_video_path(app_ui_t *ui, const char *path)
     lv_obj_t *content = media_fullscreen(ui, "视频播放器");
     ui->app_value = 0;
     if (!ui->video_player) {
-        media_button(ui->screen, "返回", 12, 12, 64, media_back, ui);
+        media_button(ui->screen, "返回", APP_HEADER_SIDE_INSET, APP_HEADER_TOP_INSET, 64, media_back, ui);
         app_ui_add_text(content, "视频播放器未就绪", LV_ALIGN_CENTER, 0, 0, 0xFF8888, NULL); return;
     }
     video_page_t *page = calloc(1, sizeof(*page));
     if (!page) {
-        media_button(ui->screen, "返回", 12, 12, 64, media_back, ui);
+        media_button(ui->screen, "返回", APP_HEADER_SIDE_INSET, APP_HEADER_TOP_INSET, 64, media_back, ui);
         app_ui_add_text(content, "内存不足，请返回后重试", LV_ALIGN_CENTER, 0, 0, 0xFF8888, NULL); return;
     }
     page->preparation_required = true; page->controls_visible = true;
@@ -688,8 +707,8 @@ static bool picker_storage_changed(app_ui_t *ui, const media_picker_t *p)
 
 static void picker_select(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event);
-    media_picker_t *p = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    media_picker_t *p = ui ? ui->page_context : NULL;
     size_t i = (size_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
     if (!p || ui->io_complete || i >= p->count) return;
     if (picker_storage_changed(ui, p)) { picker_load(ui); return; }
@@ -769,8 +788,8 @@ static void picker_load(app_ui_t *ui)
 }
 static void picker_action(lv_event_t *event)
 {
-    app_ui_t *ui = lv_event_get_user_data(event);
-    media_picker_t *p = ui->page_context;
+    app_ui_t *ui = media_event_ui(event);
+    media_picker_t *p = ui ? ui->page_context : NULL;
     if (!p || ui->io_complete) return;
     picker_load(ui);
 }
@@ -778,7 +797,9 @@ static void picker_timer(lv_timer_t *timer)
 {
     app_ui_t *ui = lv_timer_get_user_data(timer);
     media_picker_t *p = ui->page_context;
-    if (p && picker_storage_changed(ui, p)) picker_load(ui);
+    /* picker_loaded checks the source again. Do not overwrite its pending
+     * completion if storage changes during a scan. */
+    if (p && !ui->io_complete && picker_storage_changed(ui, p)) picker_load(ui);
 }
 static void media_picker(app_ui_t *ui, app_io_operation_t filter)
 {

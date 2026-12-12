@@ -32,7 +32,8 @@ for source in [*lvgl_sources,root/'main/assets/font_16.c',root/'main/assets/font
         obj=out/name
         rebuild.append((source,obj))
     objects.append(obj)
-for source in [root/'main/ui/app_home.c',root/'main/ui/app_battery.c',*[p for p in sorted((root/'main/assets/icons').glob('icon_*.c')) if p.name != 'icon_compass.c'],test/'smoke.c']:
+for source in [root/'main/ui/app_home.c',root/'main/ui/app_battery.c',root/'main/app_weather_data.c',
+               root/'main/app_tools_math.c',*[p for p in sorted((root/'main/assets/icons').glob('icon_*.c')) if p.name != 'icon_compass.c'],test/'smoke.c']:
     obj=out/(source.stem+'.o')
     rebuild.append((source,obj))
     objects.append(obj)

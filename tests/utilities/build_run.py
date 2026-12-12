@@ -66,7 +66,14 @@ for source in [root / "main/app_weather_data.c", root / "main/app_tools_math.c",
 
 def compile_one(job):
     source, obj = job
-    subprocess.run([*flags, "-c", str(source), "-o", str(obj)], check=True)
+    # GCC lexes both LVGL shader assets' GNU raw string literals even when
+    # the host configuration disables OpenGL and glTF.
+    shaders = {"lv_opengles_shader.c", "lv_gltf_view_shader.c"}
+    upstream_flags = ["-std=gnu11"] if source.name in shaders else []
+    # LV_USE_LOG=0 compiles out default_walker's printf arguments.
+    if source.name == "lv_tlsf.c":
+        upstream_flags.append("-Wno-error=unused-parameter")
+    subprocess.run([*flags, *upstream_flags, "-c", str(source), "-o", str(obj)], check=True)
 
 with ThreadPoolExecutor(max_workers=8) as pool:
     list(pool.map(compile_one, work))

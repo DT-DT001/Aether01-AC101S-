@@ -2,7 +2,7 @@
 
 #include "lvgl.h"
 
-enum { APP_HEADER_SIDE_INSET = 36, APP_HEADER_TOP_INSET = 16 };
+enum { APP_HEADER_SIDE_INSET = 40, APP_HEADER_TOP_INSET = 16 };
 
 static inline void app_ui_load_screen(lv_obj_t *screen)
 {

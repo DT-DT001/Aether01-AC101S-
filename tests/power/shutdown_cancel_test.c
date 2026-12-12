@@ -6,7 +6,7 @@
 #define TAG "test"
 typedef void *aether_bluetooth_handle_t;
 static void *s_storage=(void*)1,*s_ui=(void*)2,*s_wifi=(void*)3;
-static esp_err_t storage_error,resume_error;
+static esp_err_t storage_error,resume_error,wifi_error;
 static unsigned storage_calls,resume_calls,unblock_calls,audio_calls,wifi_calls,bt_calls,hid_calls,clock_calls;
 static bool ui_blocked;
 int64_t esp_timer_get_time(void){return 0;}
@@ -25,7 +25,7 @@ static esp_err_t aether_bluetooth_hid_set_enabled(void *p, bool enabled)
     ++hid_calls;
     return ESP_OK;
 }
-static esp_err_t aether_wifi_set_enabled(void *p,bool enabled){assert(p==s_wifi&&enabled);++wifi_calls;return ESP_OK;}
+static esp_err_t aether_wifi_set_enabled(void *p,bool enabled){assert(p==s_wifi&&enabled);++wifi_calls;return wifi_error;}
 
 static aether_board_t s_board;
 static lv_display_t display;
@@ -134,5 +134,15 @@ int main(void)
     assert(actual_cancel(&state,100)==ESP_OK&&unblock_calls==1&&audio_calls==1&&clock_calls==1&&resume_calls==2&&hid_calls==1);
     puts("PASS actual main CANCEL survives resume-mutex contention, retains storage/UI gates until worker acknowledgment, and resumes controls/radios exactly once without replaying media");
     test_peripheral_park_and_cancel();
+    state=(shutdown_context_t){.active=true,.wifi_enabled=true,.bluetooth_hid_requested=true};
+    wifi_error=ESP_ERR_TIMEOUT;
+    assert(actual_cancel(&state,100)==ESP_ERR_TIMEOUT && state.active && hid_calls==2);
+    wifi_error=ESP_OK;
+    assert(actual_cancel(&state,100)==ESP_OK && !state.active && wifi_calls==3 && hid_calls==2);
+    state=(shutdown_context_t){.active=true,.wifi_enabled=true};
+    wifi_error=ESP_ERR_TIMEOUT;
+    for(int i=0;i<3;++i) assert(actual_cancel(&state,100)==ESP_ERR_TIMEOUT && state.active);
+    assert(actual_cancel(&state,100)==ESP_OK && !state.active);
+    puts("PASS bounded Wi-Fi restore retry does not replay Bluetooth requests or trap the UI");
     return 0;
 }

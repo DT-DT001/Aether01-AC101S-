@@ -19,6 +19,11 @@ guarantee against every OOM. Tests reject low-total and fragmented heaps without
 calling the SDK or busy retrying, recover on explicit retry at the exact boundary,
 and allow retained-controller re-enable without repeating first-init admission.
 Production logs record heap values before and after actual SDK initialization.
+The harness also holds the shared radio startup guard and checks that no heap
+admission query occurs until it is released. Parking after shutdown uses a
+blocking condition variable in the queue stub. Additional tests inject
+callbacks from another peer, unsupported codec changes, AVRCP keys after
+disconnect and commands from an old session after re-enabling audio.
 
 Connection regressions hold the SDK's connection request pending and deliver
 actual GAP/A2DP callback parameter types independently of API return. They cover

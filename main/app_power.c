@@ -22,6 +22,7 @@
 #define POWER_NVS_TIMEOUT   "timeout_s"
 #define POWER_NVS_BRIGHT    "brightness"
 #define POWER_TASK_PERIOD_MS 100
+#define POWER_DIM_BEFORE_SLEEP_MS 5000U
 #define PERSIST_TIMEOUT (1U << 0)
 #define PERSIST_BRIGHTNESS (1U << 1)
 #define POWER_SOFTWARE_HOLD_MS 3000
@@ -318,13 +319,23 @@ static void prepare_shutdown(app_power_t *manager)
         err = ESP_ERR_INVALID_STATE;
         goto failed;
     }
+    bool disable_i2c_pullups = false;
+#ifdef CONFIG_AETHER_QMI_SHUTDOWN_RPU_TEST
+    const esp_err_t discharge = tg29_get_off_discharge_enabled(manager->board->pmic, &disable_i2c_pullups);
+    if (discharge != ESP_OK || !disable_i2c_pullups) {
+        ESP_LOGW(TAG, "QMI pull-up test skipped: TG29 off-discharge not verified (%s)", esp_err_to_name(discharge));
+    } else {
+        ESP_LOGI(TAG, "QMI pull-up test: TG29 off-discharge enabled");
+    }
+    if (shutdown_remaining(started) <= POWER_OFF_RESERVE_MS) { err = ESP_ERR_TIMEOUT; goto failed; }
+#endif
     sensors_touched = true;
-    err = qmi8658a_set_sleep(manager->board->imu, true);
+    err = qmi8658a_prepare_power_off(manager->board->imu, disable_i2c_pullups);
     if (err != ESP_OK) goto failed;
     if (shutdown_remaining(started) <= POWER_OFF_RESERVE_MS) { err = ESP_ERR_TIMEOUT; goto failed; }
     err = dps368_set_sleep(manager->board->barometer, true);
     if (err != ESP_OK) goto failed;
-    ESP_LOGI(TAG, "sensor low-power readback verified: QMI8658A power-down, DPS368 standby");
+    ESP_LOGI(TAG, "sensor low-power readback verified: QMI8658 power-down, barometer standby");
     remaining = shutdown_remaining(started);
     if (remaining <= POWER_OFF_RESERVE_MS) { err = ESP_ERR_TIMEOUT; goto failed; }
 
@@ -419,6 +430,7 @@ static void retry_shutdown_cancel(app_power_t *manager)
     portEXIT_CRITICAL(&s_settings_lock);
     if (!pending || !hook) return;
     const esp_err_t error = hook(context, APP_POWER_SHUTDOWN_CANCEL, 100);
+    if (error == ESP_OK) ESP_LOGI(TAG, "shutdown rollback complete");
     portENTER_CRITICAL(&s_settings_lock);
     manager->shutdown_cancel_error = error;
     portEXIT_CRITICAL(&s_settings_lock);
@@ -675,7 +687,7 @@ static void power_task(void *argument)
             sleep_requested = manager->sleep_requested;
             wake_requested = manager->wake_requested;
             request_revision = manager->request_revision;
-            const uint32_t timeout = manager->timeout_seconds;
+            const uint32_t timeout_ms = manager->timeout_seconds * 1000U;
             const uint8_t brightness = manager->brightness;
             portEXIT_CRITICAL(&s_settings_lock);
             if (!request_revision_valid || request_revision != observed_request_revision) {
@@ -701,8 +713,8 @@ static void power_task(void *argument)
                 if (err == ESP_OK) {
                     inactive = 0;
                 }
-            } else if (allow_panel_io && (sleep_requested || pending_sleep_retry || (!manager->sleeping && timeout &&
-                                          inactive >= timeout * 1000U))) {
+            } else if (allow_panel_io && (sleep_requested || pending_sleep_retry ||
+                       (!manager->sleeping && timeout_ms && inactive >= timeout_ms))) {
                 attempted_sleep = true;
                 err = apply_sleep(manager);
                 if (err == ESP_OK) {
@@ -731,7 +743,9 @@ static void power_task(void *argument)
                 display_retry_due = tick_now + pdMS_TO_TICKS(2000);
             }
             if (!manager->sleeping && allow_panel_io && err == ESP_OK) {
-                const bool dimmed = timeout && inactive >= timeout * 500U;
+                /* Never dim on wake for disabled or very short timeouts. */
+                const bool dimmed = timeout_ms > POWER_DIM_BEFORE_SLEEP_MS &&
+                                    inactive >= timeout_ms - POWER_DIM_BEFORE_SLEEP_MS;
                 const uint8_t target = dimmed && brightness > 20 ? 20 : brightness;
                 if (target != manager->applied_brightness) {
                     err = aether_board_set_display_brightness(manager->board, target);

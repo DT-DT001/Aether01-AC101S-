@@ -1,10 +1,19 @@
 # AC101S 固件升级 / Firmware upgrade
 
-适用于搭载 ESP32-S31、AC101S 音频芯片和 64 MiB Flash 的以太01。工具和镜像请使用同一个 Release 的附件，并先核对 `SHA256SUMS.txt`。
+适用于搭载 ESP32-S31 和 AC101S 音频芯片的以太01。先运行 `python -m esptool --chip esp32s31 --port COMx flash-id` 确认 Flash 容量，替换命令中的串口号。两种装配版都使用 32 MiB PSRAM。下载同一版本、同一容量的文件，核对 `SHA256SUMS.txt` 并在升级前备份设备数据。
 
-For the ESP32-S31 AC101S edition with 64 MiB flash, use files from one release and verify them against `SHA256SUMS.txt`. The package includes the application image, partition table, full image, and a read-only layout checker.
+Check the flash capacity with the command above, substituting the actual serial port for `COMx`. Both boards have 32 MiB of PSRAM. Use files for one flash capacity from a single release, verify `SHA256SUMS.txt` and back up the device before updating.
 
-## 降噪固件与模型升级 / Noise-reduction firmware and model updates
+| Flash | 发布文件 / Files | 模型 / Model | 壁纸 / Wallpaper |
+| --- | --- | --- | --- |
+| 32 MiB | `*-32M-*` | `0x1E00000` | `0x1F00000` |
+| 64 MiB | `*-64M-*` | `0x3E00000` | `0x3F00000` |
+
+**32 MB 版请直接查看[独立构建与升级说明](#32-mib-flash-装配版)和压缩包内的 `FLASHING.md`。** 下方旧版分区迁移命令和分区检查器仅供 64 MB 版使用。两种容量的完整镜像都从 `0x0` 开始写入，会覆盖原有数据。
+
+**For 32 MB boards, go to the [32 MB section](#32-mib-flash-装配版) and follow the bundled `FLASHING.md`.** The legacy migration instructions and partition checker below are for 64 MB boards only. Both full images start at `0x0` and overwrite existing data.
+
+## 64 MB 降噪固件与模型升级 / Noise-reduction firmware and model updates
 
 检查 Release 的 `SHA256SUMS.txt`，确认应用、分区表、模型和检查器都来自同一版本。当前 AI 分区表保留 `0x10000` 的 8 MiB 应用区，并从内部 `storage` 尾部划出模型区。它保留 NVS、阅读记录、扩展拼音词库和已有壁纸的地址。
 
@@ -50,7 +59,7 @@ Devices with the denoise model already installed can be updated by writing only 
 
    For `AI_READY`, use the matching application and model images. `AI_MIGRATION_READY` is the result required for an in-place partition-table migration. The table starts at `0x8000`; the application and model offsets are listed above. With an unknown table, internal FAT data or other occupied regions, keep the backup and migrate the data separately before rechecking. The checker is read-only, and flashing is a separate operation.
 
-## 壁纸版固件升级并保留设置 / In-place upgrade for wallpaper-only firmware
+## 64 MB 壁纸版固件升级并保留设置 / In-place upgrade for wallpaper-only firmware
 
 1. 确认设备型号与串口。用 esptool 读取并保存现有分区表。
 
@@ -88,6 +97,20 @@ An application-only upgrade can keep the legacy table. The colour palettes remai
 
 ## 空白板和完整重装 / Clean install
 
-完整镜像 `Aether01-AC101S-full.bin` 从 `0x0` 烧录，会覆盖原系统设置区。已有设备在重装前应先备份设置数据。
+使用与 Flash 容量对应的 `*-full.bin` 从 `0x0` 烧录，会覆盖原系统设置区。已有设备在重装前应先备份数据。
 
 The full image is written at `0x0` and overwrites the original system settings area. Back up existing device settings before a clean install.
+
+## 32 MiB Flash 装配版
+
+已有 32 MB 设备请先备份，核对分区表和 NSNet3 模型。若设备布局与 32 MB 包内的分区表一致且已安装该模型，仅升级 `0x10000` 的应用即可保留数据。分区表不匹配时请先停止，避免误写。请勿在 32 MB 设备上使用 64 MB 版的分区检查器和词库安装器。
+
+Back up the board and compare its partition table with the one in the 32 MB package. If they match and NSNet3 is already installed, update only the application at `0x10000` to keep existing data. Stop if the layouts differ. The 64 MB partition checker and dictionary installer do not support 32 MB boards.
+
+更换为 32 MiB 外部 Flash 后，使用独立配置重新构建。装配版仍使用 32 MiB PSRAM。先启用 ESP-IDF 6.1 环境，再在工程目录运行以下命令。首次配置应使用新的构建目录。
+
+```powershell
+idf.py --preview -B build/ac101s-32mb -D "SDKCONFIG=build/ac101s-32mb/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.32mb" build
+```
+
+使用该构建生成的引导程序、分区表、应用和 NSNet3 模型。四个偏移依次为 `0x2000`、`0x8000`、`0x10000`、`0x1E00000`，壁纸分区从 `0x1F00000` 开始。首次安装和后续升级均按实机 Flash 容量选择对应构建。64 MiB 发布镜像和按 64 MiB 布局校验的升级工具仅适用于其对应布局。

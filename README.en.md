@@ -1,6 +1,6 @@
 # Aether01 AC101S firmware
 
-This standalone firmware demo targets the AC101S edition of Aether01, a handheld ESP32-S31 device with 64 MiB flash, 32 MiB PSRAM, a 480 × 480 AMOLED touchscreen, and TF storage. It uses ESP-IDF 6.1 and LVGL 9.5. Device coverage is still developing and the demo may contain bugs.
+This firmware demo targets the AC101S edition of Aether01, a handheld ESP32-S31 device with 32 or 64 MiB flash, 32 MiB PSRAM, a 480 × 480 AMOLED touchscreen, and TF storage. It uses ESP-IDF 6.1 and LVGL 9.5. It supports QMI8658A/B motion sensors and selects the DPS368 or ZTS8031 pressure compensation routine at startup. Device coverage is still developing and the demo may contain bugs.
 
 [Download firmware](https://github.com/DT-DT001/Aether01-AC101S-/releases/latest) · [中文说明](README.md) · [AC101S hardware](https://github.com/DT-DT001/Aether01-Hardware-AC101S) · [I/O and power map](docs/hardware/io-power-map.md)
 
@@ -56,13 +56,13 @@ The firmware includes music playback with a live five-band EQ, video, recording,
 
 2048 supports swipe controls and directional acceleration gestures. Hold the device steady, then move it briskly along the plane of the screen to shift the tiles. Sokoban and Snake respond to directional touch regions, and Snake also supports tilt. Dice supports one to three dice and optional shake input. Falling Blocks includes a landing preview, quick drop, and pause.
 
-The power button and screen timeout pause the foreground app while music keeps playing. Press the power button to resume. Air Mouse includes common computer shortcuts and saves drift calibration and sensitivity settings across restarts. OBS scene labels can be renamed.
+The display dims for the final five seconds before automatic sleep. Touching the screen restores brightness and restarts the timer. Selecting Never disables both automatic dimming and sleep. The power button and screen timeout pause the foreground app while music keeps playing. Press the power button to resume. Air Mouse includes common computer shortcuts and saves drift calibration and sensitivity settings across restarts. OBS scene labels can be renamed.
 
 Music playback supports synchronized LRC lyrics, previews the target time while scrubbing, and remembers playback position. The recorder shows a live waveform and has its own recording list. The offline Pinyin keyboard supports Chinese text entry with word candidates and an optional vocabulary extension. Long-press a file to see its details, copy it, move it, or delete it.
 
-Build from this checkout using an ESP-IDF 6.1 environment with ESP32-S31 support.
+**Check flash capacity before selecting a download.** Both variants have 32 MiB of PSRAM. Choose the `32M` or `64M` files by flash size. Back up the board first. Full images overwrite device data.
 
-See the [AC101S firmware upgrade guide](docs/development/ac101s-firmware-upgrade.md) for preserving settings and checking the wallpaper partition.
+The following ESP-IDF 6.1 commands build the **64 MB** version. See the [upgrade guide](docs/development/ac101s-firmware-upgrade.md) for the separate 32 MB build and partition checks.
 
 ```sh
 idf.py --preview set-target esp32s31

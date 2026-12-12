@@ -4,6 +4,9 @@
 #include "app_motion_filter.h"
 #include "app_ui_gyro_calibration.h"
 #include "esp_timer.h"
+#ifdef AETHER_UI_SELFTEST
+#include "esp_log.h"
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +144,11 @@ static bool apply_zero(motion_page_t *page, const app_telemetry_snapshot_t *samp
     if (!fresh_imu(sample) || !app_motion_filter_zero_at(&page->filter, sample->imu.accel_mps2,
                                                        sample->imu_updated_ms)) return false;
     memcpy(zero_reference, page->filter.reference, sizeof(zero_reference));
+#ifdef AETHER_UI_SELFTEST
+    ESP_LOGI("pose_check", "zero stamp=%lu gravity_milli=%d,%d,%d", (unsigned long)sample->imu_updated_ms,
+             (int)(sample->imu.accel_mps2[0]*1000), (int)(sample->imu.accel_mps2[1]*1000),
+             (int)(sample->imu.accel_mps2[2]*1000));
+#endif
     page->zero_pending = false;
     update_labels(page);
     motion_state(page, "已归零", INSTRUMENT_TEAL);
@@ -245,9 +253,9 @@ static lv_obj_t *text(lv_obj_t *parent,const char *value,int x,int y,uint32_t co
 }
 typedef struct {
     lv_obj_t *bubble, *state, *roll_value, *pitch_value;
-    uint32_t stamp;
+    uint32_t stamp, zero_requested_ms;
     float roll, pitch;
-    bool ready, sleeping, level;
+    bool ready, sleeping, level, zero_pending;
 } level_page_t;
 
 static void level_cleanup(app_ui_t *ui)
@@ -273,6 +281,7 @@ static void level_tick(lv_timer_t *timer)
     if (app_power_is_sleeping(ui->power)) {
         if (!page->sleeping) app_telemetry_set_interest(0);
         page->sleeping = true;
+        page->zero_pending = false;
         level_wait(page);
         return;
     }
@@ -284,6 +293,15 @@ static void level_tick(lv_timer_t *timer)
     app_telemetry_get(&sample);
     const float *gyro = sample.imu.gyro_dps;
     const float rotation_squared = gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2];
+    if (page->zero_pending) {
+        const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+        if (now - page->zero_requested_ms > 800) page->zero_pending = false;
+        else if (fresh_imu(&sample) && rotation_squared <= 45.0f * 45.0f &&
+                 app_motion_level_reference(sample.imu.accel_mps2, zero_reference)) {
+            page->zero_pending = false;
+            page->ready = false;
+        } else return;
+    }
     float roll, pitch;
     if (!fresh_imu(&sample) || !isfinite(rotation_squared) ||
         (!sample.imu.gyro_stationary && rotation_squared > 45.0f * 45.0f) ||
@@ -305,6 +323,10 @@ static void level_tick(lv_timer_t *timer)
                  (int)lroundf(-page->roll * scale));
     const bool level = angle <= (page->level && was_ready ? .6f : .45f);
     if (!was_ready || page->level != level) {
+#ifdef AETHER_UI_SELFTEST
+        ESP_LOGI("pose_check", "level stamp=%lu roll_mdeg=%d pitch_mdeg=%d",
+                 (unsigned long)page->stamp, (int)(page->roll*1000), (int)(page->pitch*1000));
+#endif
         page->level = level;
         lv_obj_set_style_bg_color(page->bubble, lv_color_hex(level ? INSTRUMENT_TEAL : INSTRUMENT_BLUE), 0);
         app_ui_label_text(page->state, level ? "已水平" : "倾斜");
@@ -316,6 +338,11 @@ static void level_tick(lv_timer_t *timer)
 static void open_level(lv_event_t *event)
 {
     app_ui_t *ui = lv_event_get_user_data(event);
+    /* Navigating while the IMU is waking must not lose a zero request.
+     * Carry its original deadline, never a pointer to the outgoing page. */
+    const motion_page_t *pose = ui->page_context;
+    const bool zero_pending = pose && pose->zero_pending;
+    const uint32_t zero_requested_ms = pose ? pose->zero_requested_ms : 0;
     lv_obj_t *content = app_ui_begin_page(ui, "水平仪");
     ui->page_back = app_open_motion;
     level_page_t *page = calloc(1, sizeof(*page));
@@ -325,6 +352,8 @@ static void open_level(lv_event_t *event)
     }
     ui->page_context = page;
     ui->page_cleanup = level_cleanup;
+    page->zero_pending = zero_pending;
+    page->zero_requested_ms = zero_requested_ms;
     lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *card = instrument_card(content, 0, 0, 408, 272);
     lv_obj_t *dial = lv_obj_create(card);

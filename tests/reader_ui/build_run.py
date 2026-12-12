@@ -39,7 +39,9 @@ def compile_source(source: Path) -> Path:
     newest = max(path.stat().st_mtime for path in [source, *dependencies])
     if obj.exists() and obj.stat().st_mtime >= newest:
         return obj
-    subprocess.run(flags + ["-c", str(source), "-o", str(obj)], check=True, capture_output=True)
+    # LVGL embeds two GPU shaders as raw string literals, a GNU C extension.
+    extra = ["-std=gnu11"] if source.name in {"lv_opengles_shader.c", "lv_gltf_view_shader.c"} else []
+    subprocess.run(flags + extra + ["-c", str(source), "-o", str(obj)], check=True, capture_output=True)
     return obj
 
 

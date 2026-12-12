@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <setjmp.h>
@@ -72,6 +73,8 @@ void app_telemetry_resume(void) { ++resumes; step('R'); }
 esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t handle, bool sleep)
 { (void)handle; if (sleep) { ++qmi_sleeps; step('I'); return qmi_sleep_error; }
   ++qmi_restores; step('i'); return restore_error; }
+esp_err_t qmi8658a_prepare_power_off(qmi8658a_handle_t handle, bool disable_i2c_pullups)
+{ assert(!disable_i2c_pullups); return qmi8658a_set_sleep(handle, true); }
 esp_err_t dps368_set_sleep(dps368_handle_t handle, bool sleep)
 { (void)handle; if (sleep) { ++dps_sleeps; step('D'); return dps_sleep_error; }
   ++dps_restores; step('d'); return restore_error; }
@@ -403,6 +406,61 @@ static void run_worker(unsigned iterations)
 {
     loop_limit = iterations;
     if (!setjmp(stop_loop)) power_task(&manager);
+}
+
+/* The mock wait advances the clock before the worker samples inactivity. */
+static void poll_idle_at(uint32_t elapsed_ms)
+{
+    clock_ms = display.last_activity + elapsed_ms - POWER_TASK_PERIOD_MS;
+    run_worker(loop_number + 1);
+}
+
+static int test_dim_before_sleep(void)
+{
+    static const uint32_t seconds[] = {15, 30, 60, 120, 300, 600, 1800, 3600};
+    for (size_t i = 0; i < sizeof(seconds) / sizeof(seconds[0]); ++i) {
+        reset();
+        CHECK(app_power_set_timeout(&manager, seconds[i], false) == ESP_OK);
+        const uint32_t deadline = seconds[i] * 1000U;
+        poll_idle_at(deadline - 5001U);
+        CHECK(!manager.dimmed && applied_brightness == 80 && !sleeps);
+        poll_idle_at(deadline - 5000U);
+        CHECK(manager.dimmed && applied_brightness == 20 && !sleeps);
+        poll_idle_at(deadline - 1U);
+        CHECK(manager.dimmed && !sleeps);
+        poll_idle_at(deadline);
+        CHECK(manager.sleeping && sleeps == 1);
+    }
+    puts("PASS all display timeout options dim only during the final five seconds");
+
+    reset();
+    display.last_activity = UINT32_MAX - 10000U;
+    poll_idle_at(26000);
+    CHECK(manager.dimmed && applied_brightness == 20);
+    lv_display_trigger_activity(&display);
+    poll_idle_at(POWER_TASK_PERIOD_MS);
+    CHECK(!manager.dimmed && applied_brightness == 80);
+    poll_idle_at(24999);
+    CHECK(!manager.dimmed && !sleeps);
+    poll_idle_at(25000);
+    CHECK(manager.dimmed && !sleeps);
+    CHECK(app_power_set_timeout(&manager, 0, false) == ESP_OK);
+    poll_idle_at(3600000);
+    CHECK(!manager.dimmed && applied_brightness == 80 && !sleeps);
+    puts("PASS activity restores brightness and restarts timing across tick wrap, never-sleep cancels dimming");
+
+    reset();
+    CHECK(app_power_set_brightness(&manager, 10, false) == ESP_OK);
+    poll_idle_at(25000);
+    CHECK(applied_brightness == 10 && !sleeps);
+    reset();
+    CHECK(app_power_set_timeout(&manager, 5, false) == ESP_OK);
+    poll_idle_at(4999);
+    CHECK(!manager.dimmed && applied_brightness == 80);
+    poll_idle_at(5000);
+    CHECK(sleeps == 1);
+    puts("PASS dimming never raises low brightness or darkens a short timeout at startup");
+    return 0;
 }
 
 static void unlock_second_iteration(unsigned iteration)
@@ -745,6 +803,7 @@ static int test_user_key_dispatch(void)
 }
 int main(void)
 {
+    CHECK(test_dim_before_sleep() == 0);
     CHECK(test_standby_clock_policy() == 0);
     CHECK(test_standby_audio_guard() == 0);
     reset();

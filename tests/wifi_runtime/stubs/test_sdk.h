@@ -16,6 +16,8 @@ typedef void (*event_handler_t)(void *,esp_event_base_t,int32_t,void *);
 #define ESP_ERR_WIFI_NOT_CONNECT 0x300f
 typedef struct { unsigned value; } esp_netif_t;
 typedef struct { uint32_t addr; } esp_ip4_addr_t;
+typedef struct { esp_ip4_addr_t ip; } esp_netif_ip_info_t;
+esp_err_t esp_netif_get_ip_info(esp_netif_t *,esp_netif_ip_info_t *);
 typedef struct { esp_netif_t *esp_netif; struct { esp_ip4_addr_t ip; } ip_info; } ip_event_got_ip_t;
 typedef struct { uint16_t reason; } wifi_event_sta_disconnected_t;
 typedef struct { uint32_t status; } wifi_event_sta_scan_done_t;

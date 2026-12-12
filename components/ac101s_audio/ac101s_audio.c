@@ -190,7 +190,7 @@ esp_err_t ac101s_audio_new(const ac101s_audio_config_t *config,
         .pull_down_en = GPIO_PULLDOWN_ENABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    esp_err_t ret = gpio_config(&pa_cfg);
+    esp_err_t ret = config->pa_output_ready ? ESP_OK : gpio_config(&pa_cfg);
     if (ret != ESP_OK) {
         vSemaphoreDelete(handle->mutex);
         free(handle);

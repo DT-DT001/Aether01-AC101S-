@@ -337,6 +337,12 @@ static void test_shared_level_zero(app_ui_t *ui)
     advance(300);
     click_motion_button(ui, "姿态归零");
     assert(find(ui->screen, "将设备放稳"));
+    click_motion_button(ui, "水平仪");
+    pose(8, -5, 10);
+    assert(find(ui->screen, "已水平") && fabsf(level_value(ui, 0)) < .01f);
+    ui->page_back(ui);
+    advance(300);
+    click_motion_button(ui, "姿态归零");
     pose(18, -12, 20);
     click_motion_button(ui, "水平仪");
     assert(find(ui->screen, "已水平"));

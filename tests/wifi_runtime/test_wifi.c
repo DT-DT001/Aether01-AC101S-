@@ -1,7 +1,9 @@
 #include "aether_wifi.h"
+#include "aether_radio_guard.h"
 #include "test_sdk.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
 #include <assert.h>
 #include <stdatomic.h>
@@ -19,12 +21,18 @@ static void *wifi_context,*ip_context;
 esp_event_base_t WIFI_EVENT="wifi",IP_EVENT="ip";
 static esp_netif_t netif;
 static atomic_bool initialized,started,attempting,linked,flash_busy;
-static atomic_bool hold_disconnect,hold_start_event;
+static atomic_bool hold_disconnect,hold_start_event,idle_disconnect_ok;
+enum { UNBLOCKED, DEQUEUED, DRIVER_START, DRIVER_STOP };
+static atomic_int owner_hold;
+static atomic_bool owner_held;
 static atomic_bool hold_scan,scan_entered,fail_ap_info,mismatch_ap;
+static atomic_bool mismatch_ip;
+static unsigned reject_caps,psram_queues,internal_queues,deleted_queues;
 static atomic_int fail_init,fail_scan,fail_commit,fail_task,fail_stop,fail_deinit,fail_disconnect;
 static atomic_uint connect_calls,clear_calls,commit_calls,set_calls,erase_calls;
 static atomic_uint scan_calls,scan_conflicts,disconnect_calls,scan_stop_calls;
 static atomic_uint task_creates;
+static atomic_uint idle_waits;
 static atomic_uint wifi_init_calls,heap_log_queries,init_log_before,init_log_after;
 static atomic_llong time_shift;
 static wifi_config_t applied;
@@ -51,8 +59,18 @@ static void delay(unsigned ms) { struct timespec t={ms/1000,(long)(ms%1000)*1000
 int64_t esp_timer_get_time(void)
 { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (int64_t)t.tv_sec*1000000+t.tv_nsec/1000+time_shift; }
 static void advance(unsigned ms) { time_shift+=(int64_t)ms*1000; delay(130); }
-QueueHandle_t xQueueCreate(unsigned capacity,size_t size)
+static void pause_owner_at(int point)
 {
+    if(owner_hold!=point) return;
+    owner_held=true;
+    while(owner_hold==point) delay(1);
+}
+QueueHandle_t xQueueCreateWithCaps(unsigned capacity,size_t size,unsigned caps)
+{
+    assert(capacity==32 && size*capacity>=3072);
+    if(reject_caps & caps) return NULL;
+    if(caps==(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)) ++psram_queues;
+    else { assert(caps==(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)); ++internal_queues; }
     QueueHandle_t q=calloc(1,sizeof(*q)); assert(q); q->data=calloc(capacity,size); assert(q->data);
     q->capacity=capacity; q->size=(unsigned)size; pthread_mutex_init(&q->lock,NULL); pthread_cond_init(&q->ready,NULL); return q;
 }
@@ -68,15 +86,18 @@ BaseType_t xQueueReceive(QueueHandle_t q,void *data,TickType_t ticks)
 {
     pthread_mutex_lock(&q->lock);
     if(!q->count && ticks) {
+        if(ticks==portMAX_DELAY) ++idle_waits;
         struct timespec end; clock_gettime(CLOCK_REALTIME,&end); end.tv_nsec+=(long)ticks*1000000;
         end.tv_sec+=end.tv_nsec/1000000000; end.tv_nsec%=1000000000;
         pthread_cond_timedwait(&q->ready,&q->lock,&end);
     }
     if(!q->count) { pthread_mutex_unlock(&q->lock); return pdFALSE; }
     memcpy(data,q->data+q->head*q->size,q->size); q->head=(q->head+1)%q->capacity; --q->count;
-    pthread_mutex_unlock(&q->lock); return pdTRUE;
+    pthread_mutex_unlock(&q->lock);
+    pause_owner_at(DEQUEUED);
+    return pdTRUE;
 }
-void vQueueDelete(QueueHandle_t q) { pthread_cond_destroy(&q->ready); pthread_mutex_destroy(&q->lock); free(q->data); free(q); }
+void vQueueDeleteWithCaps(QueueHandle_t q) { ++deleted_queues; pthread_cond_destroy(&q->ready); pthread_mutex_destroy(&q->lock); free(q->data); free(q); }
 static void *task_entry(void *unused) { (void)unused; task.entry(task.context); return NULL; }
 BaseType_t xTaskCreate(void (*entry)(void *),const char *name,uint32_t stack,void *context,int priority,TaskHandle_t *out)
 { (void)name; (void)priority; assert(stack>=8192); if(fail_task) return pdFALSE; ++task_creates; task.entry=entry; task.context=context; if(out) *out=&task; assert(!pthread_create(&task.thread,NULL,task_entry,NULL)); return pdPASS; }
@@ -85,6 +106,12 @@ void vTaskDelete(TaskHandle_t h) { (void)h; pthread_exit(NULL); }
 esp_err_t esp_netif_init(void) { return ESP_OK; }
 esp_err_t esp_event_loop_create_default(void) { return ESP_OK; }
 esp_netif_t *esp_netif_create_default_wifi_sta(void) { return &netif; }
+esp_err_t esp_netif_get_ip_info(esp_netif_t *iface,esp_netif_ip_info_t *out)
+{
+    assert(iface==&netif);
+    out->ip.addr=linked ? (mismatch_ip ? 0x04030202 : 0x04030201) : 0;
+    return ESP_OK;
+}
 void esp_netif_destroy_default_wifi(void *p) { assert(p==&netif && !initialized); }
 esp_err_t esp_event_handler_instance_register(esp_event_base_t base,int32_t id,event_handler_t cb,void *ctx,esp_event_handler_instance_t *out)
 { assert(id==-1); if(base==WIFI_EVENT) { wifi_handler=cb; wifi_context=ctx; } else { ip_handler=cb; ip_context=ctx; } *out=(void *)base; return ESP_OK; }
@@ -96,7 +123,7 @@ static void got_ip(void)
 { linked=true; attempting=false; ip_event_got_ip_t ip={.esp_netif=&netif,.ip_info.ip.addr=0x04030201}; ip_handler(ip_context,IP_EVENT,IP_EVENT_STA_GOT_IP,&ip); }
 esp_err_t esp_wifi_init(const wifi_init_config_t *c)
 {
-    assert(c && !initialized); ++wifi_init_calls;
+    assert(c && !initialized); pause_owner_at(DRIVER_START); ++wifi_init_calls;
     assert(c->static_rx_buf_num==4 && c->rx_ba_win==4 && c->tx_buf_type==0 && c->static_tx_buf_num==4);
     assert(c->dynamic_rx_buf_num==12 && c->cache_tx_buf_num==8 && c->rx_mgmt_buf_num==5 && c->mgmt_sbuf_num==6);
     if(fail_init) return ESP_ERR_NO_MEM;
@@ -106,10 +133,17 @@ esp_err_t esp_wifi_set_storage(int storage) { assert(initialized && storage==WIF
 esp_err_t esp_wifi_set_mode(int mode) { assert(initialized && mode==WIFI_MODE_STA); return ESP_OK; }
 esp_err_t esp_wifi_start(void)
 { assert(initialized); started=true; if(!hold_start_event) wifi_handler(wifi_context,WIFI_EVENT,WIFI_EVENT_STA_START,NULL); return ESP_OK; }
-esp_err_t esp_wifi_stop(void) { assert(initialized); if(fail_stop) return ESP_FAIL; started=attempting=linked=false; return ESP_OK; }
+esp_err_t esp_wifi_stop(void) { assert(initialized); pause_owner_at(DRIVER_STOP); if(fail_stop) return ESP_FAIL; started=attempting=linked=false; return ESP_OK; }
 esp_err_t esp_wifi_deinit(void) { assert(initialized && !started); if(fail_deinit) return ESP_FAIL; initialized=false; return ESP_OK; }
 esp_err_t esp_wifi_connect(void) { assert(initialized && started); attempting=true; ++connect_calls; return ESP_OK; }
-esp_err_t esp_wifi_disconnect(void) { ++disconnect_calls; if(fail_disconnect) return ESP_FAIL; if(!attempting && !linked) return ESP_ERR_WIFI_NOT_CONNECT; if(!hold_disconnect) emit_disconnect(8); return ESP_OK; }
+esp_err_t esp_wifi_disconnect(void)
+{
+    ++disconnect_calls;
+    if(fail_disconnect) return ESP_FAIL;
+    if(!attempting && !linked) return idle_disconnect_ok ? ESP_OK : ESP_ERR_WIFI_NOT_CONNECT;
+    if(!hold_disconnect) emit_disconnect(8);
+    return ESP_OK;
+}
 esp_err_t esp_wifi_set_config(int iface,wifi_config_t *config) { assert(iface==0 && started); applied=*config; return ESP_OK; }
 esp_err_t esp_wifi_set_ps(int mode) { assert(mode==WIFI_PS_MIN_MODEM); return ESP_OK; }
 esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *c,bool block)
@@ -298,9 +332,18 @@ static void test_scan_priority(void)
     delay(130); assert(snapshot(h).connected && scan_calls==scans+1 && disconnect_calls==disconnects && snapshot(h).last_error==ESP_OK);
     finish_scan_event(); wait_state(h,AETHER_WIFI_CONNECTED);
     emit_disconnect(201); wait_state(h,AETHER_WIFI_CONNECTING); assert(snapshot(h).retry_delay_ms==1000);
+    idle_disconnect_ok=true;
+    disconnects=disconnect_calls;
     calls=connect_calls; assert(aether_wifi_scan(h)==ESP_OK); wait_state(h,AETHER_WIFI_SCANNING); advance(1300);
-    assert(connect_calls==calls && !snapshot(h).retry_delay_ms && !snapshot(h).retry_count);
+    assert(disconnect_calls==disconnects && connect_calls==calls && !snapshot(h).retry_delay_ms && !snapshot(h).retry_count);
     finish_scan_event(); wait_state(h,AETHER_WIFI_IDLE);
+    /* The next scan acts as a queue barrier for the idle disconnect. */
+    assert(aether_wifi_disconnect(h)==ESP_OK);
+    assert(aether_wifi_scan(h)==ESP_OK); wait_state(h,AETHER_WIFI_SCANNING);
+    finish_scan_event(); wait_state(h,AETHER_WIFI_IDLE);
+    advance(2200);
+    assert(disconnect_calls==disconnects && connect_calls==calls && started && snapshot(h).state==AETHER_WIFI_IDLE);
+    idle_disconnect_ok=false;
     puts("PASS connected background scans preserve the link; explicit offline scan cancels scheduled retry without racing SDK association");
 
     assert(aether_wifi_connect(h,&open,"",false)==ESP_OK); wait_state(h,AETHER_WIFI_CONNECTING); got_ip(); wait_state(h,AETHER_WIFI_CONNECTED);
@@ -385,8 +428,127 @@ static void test_scan_priority(void)
     wifi_handler(wifi_context,WIFI_EVENT,WIFI_EVENT_STA_START,NULL); delay(130);
     assert(connect_calls==calls && snapshot(h).state==AETHER_WIFI_SCANNING);
     finish_scan_event(); wait_state(h,AETHER_WIFI_IDLE); hold_start_event=false;
+    assert(snapshot(h).saved_network);
+    idle_disconnect_ok=true;
+    disconnects=disconnect_calls;
+    assert(aether_wifi_forget(h)==ESP_OK);
+    for(unsigned i=0;i<2000 && snapshot(h).saved_network;++i) delay(1);
+    wait_persist(h);
+    advance(2200);
+    assert(!snapshot(h).saved_network && !saved_bytes && disconnect_calls==disconnects);
+    assert(started && snapshot(h).enabled && snapshot(h).state==AETHER_WIFI_IDLE);
+    idle_disconnect_ok=false;
+    puts("PASS retry-backoff scan, idle disconnect and idle forget never wait for a nonexistent SDK disconnect event");
     assert(aether_wifi_del(h,2000)==ESP_OK); pthread_join(task.thread,NULL);
-    puts("PASS explicit scan before delayed STA_START suppresses saved association and a late START cannot resurrect it; remembered credentials stay available");
+    puts("PASS explicit scan before delayed STA_START suppresses saved association and a late START cannot resurrect it");
+}
+static void test_retry_ownership(void)
+{
+    const aether_wifi_ap_t other={.ssid="replacement",.authmode=WIFI_AUTH_OPEN,.supported=true};
+    aether_wifi_handle_t h=NULL;
+    saved_fixture();
+    assert(aether_wifi_new(&h)==ESP_OK);
+    assert(aether_radio_begin_startup());
+    const unsigned starts=wifi_init_calls;
+    assert(aether_wifi_set_enabled(h,true)==ESP_OK);
+    delay(50);
+    assert(wifi_init_calls==starts);
+    aether_radio_end_startup();
+    wait_state(h,AETHER_WIFI_CONNECTING);
+    const unsigned waits=idle_waits;
+    got_ip(); wait_state(h,AETHER_WIFI_CONNECTED);
+    for(unsigned i=0;i<1000 && idle_waits==waits;++i) delay(1);
+    assert(idle_waits>waits);
+    unsigned calls=connect_calls, cancels=disconnect_calls;
+    hold_disconnect=true;
+    ip_handler(ip_context,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);
+    wait_state(h,AETHER_WIFI_CONNECTING);
+    got_ip(); advance(1200);
+    assert(!snapshot(h).connected && connect_calls==calls);
+    assert(aether_wifi_connect(h,&other,"",false)==ESP_OK);
+    wait_state(h,AETHER_WIFI_DISCONNECTING);
+    assert(disconnect_calls==cancels+1 && connect_calls==calls);
+    emit_disconnect(8); wait_state(h,AETHER_WIFI_CONNECTING);
+    assert(connect_calls==calls+1 && !strcmp((char *)applied.sta.ssid,other.ssid));
+    got_ip(); wait_state(h,AETHER_WIFI_CONNECTED);
+    emit_disconnect(201); wait_state(h,AETHER_WIFI_CONNECTING);
+    assert(snapshot(h).retry_count==1);
+    advance(1200); assert(connect_calls==calls+2);
+    advance(20200);
+    assert(!snapshot(h).connected && snapshot(h).retry_count==2);
+    advance(2200);
+    assert(snapshot(h).state==AETHER_WIFI_ERROR && snapshot(h).last_error==ESP_ERR_TIMEOUT);
+    assert(!started && !initialized && connect_calls==calls+2);
+    hold_disconnect=false;
+    hold_start_event=true;
+    assert(aether_wifi_set_enabled(h,true)==ESP_OK);
+    wait_state(h,AETHER_WIFI_STARTING);
+    advance(5200);
+    wait_state(h,AETHER_WIFI_ERROR);
+    assert(!started && !initialized && snapshot(h).last_error==ESP_ERR_TIMEOUT);
+    hold_start_event=false;
+    assert(aether_wifi_set_enabled(h,true)==ESP_OK);
+    wait_state(h,AETHER_WIFI_CONNECTING);
+    got_ip(); wait_state(h,AETHER_WIFI_CONNECTED);
+    fail_disconnect=1;
+    ip_handler(ip_context,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);
+    wait_state(h,AETHER_WIFI_ERROR);
+    assert(!started && !initialized && snapshot(h).last_error==ESP_FAIL);
+    fail_disconnect=0;
+    assert(aether_wifi_del(h,2000)==ESP_OK);
+    pthread_join(task.thread,NULL);
+    puts("PASS radio startup admission and event-only idle wait; LOST_IP fences late DHCP and AP changes, timeouts and rejected cancels release driver ownership");
+}
+static void *request_peer(void *arg)
+{
+    assert(aether_wifi_peer_acquire(arg,2000)==ESP_OK);
+    return NULL;
+}
+
+static void test_peer_intent_order(void)
+{
+    saved_fixture();
+    /* Stop at the queue boundary or inside an already executing driver
+     * operation. The peer request must not roll either transition back. */
+    const struct { int point; bool initially_on, queue_second, override, expected; } cases[]={
+        {DEQUEUED,false,false,false,true},
+        {DEQUEUED,true,false,false,false},
+        {DEQUEUED,false,true,false,false},
+        {DEQUEUED,false,true,true,true},
+        {DRIVER_START,false,false,false,true},
+        {DRIVER_STOP,true,false,false,false},
+    };
+    for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);++i) {
+        aether_wifi_handle_t h=NULL;
+        assert(aether_wifi_new(&h)==ESP_OK);
+        if(cases[i].initially_on) {
+            assert(aether_wifi_set_enabled(h,true)==ESP_OK);
+            wait_state(h,AETHER_WIFI_CONNECTING);
+            got_ip(); wait_state(h,AETHER_WIFI_CONNECTED);
+        }
+        owner_held=false;
+        owner_hold=cases[i].point;
+        assert(aether_wifi_set_enabled(h,!cases[i].initially_on)==ESP_OK);
+        for(unsigned n=0;n<2000 && !owner_held;++n) delay(1);
+        assert(owner_held);
+        if(cases[i].queue_second) assert(aether_wifi_set_enabled(h,false)==ESP_OK);
+        pthread_t peer;
+        assert(pthread_create(&peer,NULL,request_peer,h)==0);
+        for(unsigned n=0;n<2000 && !snapshot(h).peer_radio;++n) delay(1);
+        assert(snapshot(h).peer_radio);
+        if(cases[i].override) assert(aether_wifi_set_enabled(h,true)==ESP_OK);
+        const unsigned waits=idle_waits;
+        owner_hold=UNBLOCKED;
+        assert(pthread_join(peer,NULL)==0);
+        for(unsigned n=0;n<2000 && idle_waits==waits;++n) delay(1);
+        assert(idle_waits>waits && snapshot(h).enabled_preference==cases[i].expected);
+        assert(aether_wifi_peer_release(h,2000)==ESP_OK);
+        wait_state(h,cases[i].expected ? AETHER_WIFI_CONNECTING : AETHER_WIFI_OFF);
+        assert(started==cases[i].expected && !snapshot(h).peer_radio);
+        assert(aether_wifi_del(h,2000)==ESP_OK);
+        pthread_join(task.thread,NULL);
+    }
+    puts("PASS peer lease honors pre-lease toggles in FIFO order, later overrides and in-progress driver startup/shutdown");
 }
 static void test_peer_radio_lease(void)
 {
@@ -445,7 +607,16 @@ static void test_peer_radio_lease(void)
 
 int main(void)
 {
-    aether_wifi_handle_t h=NULL; assert(aether_wifi_new(&h)==ESP_OK && aether_wifi_get_default()==h);
+    aether_wifi_handle_t h=NULL;
+    reject_caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_INTERNAL;
+    assert(aether_wifi_new(&h)==ESP_ERR_NO_MEM && !h && !aether_wifi_get_default());
+    reject_caps=MALLOC_CAP_SPIRAM;
+    assert(aether_wifi_new(&h)==ESP_OK && internal_queues==1 && !psram_queues);
+    assert(aether_wifi_del(h,0)==ESP_OK && deleted_queues==1);
+    reject_caps=0;
+    assert(aether_wifi_new(&h)==ESP_OK && aether_wifi_get_default()==h);
+    assert(psram_queues==1 && internal_queues==1);
+    puts("PASS command queue prefers external memory, retains full capacity and releases both fallback and ordinary allocations");
     assert(!task_creates && snapshot(h).state==AETHER_WIFI_OFF);
     aether_wifi_ap_t idle_ap={.ssid="idle",.authmode=WIFI_AUTH_OPEN,.supported=true};
     assert(aether_wifi_scan(h)==ESP_ERR_INVALID_STATE && aether_wifi_disconnect(h)==ESP_ERR_INVALID_STATE);
@@ -471,7 +642,14 @@ int main(void)
     assert(aether_wifi_connect(h,&enterprise,"example-password",true)==ESP_ERR_INVALID_ARG);
     puts("PASS first-enable task OOM retries safely; actual owner task scans/AP RSSI/security and password validation");
     flash_busy=true; assert(aether_wifi_connect(h,&secure,"example-password",true)==ESP_OK); wait_state(h,AETHER_WIFI_CONNECTING);
-    got_ip(); wait_state(h,AETHER_WIFI_CONNECTED); delay(20);
+    fail_ap_info=true;
+    got_ip(); delay(80);
+    assert(!snapshot(h).connected && !snapshot(h).persistence_pending);
+    const unsigned attempts=connect_calls;
+    fail_ap_info=false;
+    wait_state(h,AETHER_WIFI_CONNECTED); delay(20);
+    assert(connect_calls==attempts);
+    puts("PASS one DHCP event survives a transient AP-info error without an extra connect or premature credential write");
     assert(!strcmp(snapshot(h).ip,"1.2.3.4") && snapshot(h).persistence_pending && !commit_calls);
     assert(aether_wifi_set_enabled(h,false)==ESP_OK); wait_state(h,AETHER_WIFI_OFF);
     advance(1200); assert(!commit_calls && !initialized);
@@ -532,8 +710,13 @@ int main(void)
     calls=connect_calls;ip_handler(ip_context,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);delay(130);
     assert(snapshot(h).retry_count==0 && connect_calls==calls);
     fail_ap_info=true;got_ip();delay(130);assert(snapshot(h).state==AETHER_WIFI_CONNECTING&&!snapshot(h).persistence_pending);
-    fail_ap_info=false;mismatch_ap=true;got_ip();delay(130);assert(snapshot(h).state==AETHER_WIFI_CONNECTING);
-    mismatch_ap=false;got_ip();wait_state(h,AETHER_WIFI_CONNECTED);wait_persist(h);
+    ip_handler(ip_context,IP_EVENT,IP_EVENT_STA_LOST_IP,NULL);
+    delay(50);fail_ap_info=false;delay(360);
+    assert(!snapshot(h).connected&&!snapshot(h).persistence_pending);
+    mismatch_ap=true;got_ip();delay(130);assert(snapshot(h).state==AETHER_WIFI_CONNECTING);
+    mismatch_ap=false;mismatch_ip=true;got_ip();delay(130);
+    assert(!snapshot(h).connected&&!snapshot(h).persistence_pending);
+    mismatch_ip=false;got_ip();wait_state(h,AETHER_WIFI_CONNECTED);wait_persist(h);
     /* Hold one actual SDK operation so OFF, ON, old IP and the old driver's
      * disconnect notification are deterministically queued across epochs. */
     hold_scan=true;scan_entered=false;aether_wifi_scan(h);
@@ -564,6 +747,9 @@ int main(void)
     assert(wifi_init_calls && init_log_before==wifi_init_calls && init_log_after==wifi_init_calls && heap_log_queries==wifi_init_calls*8);
     puts("PASS actual driver-init config is RX4/BA4/TX4/dynamic12/cache8/mgmt5/short6; before/after diagnostics cover success and failed init recovery");
     test_peer_radio_lease();
+    test_peer_intent_order();
+    test_retry_ownership();
     test_enabled_preference();
+    assert(psram_queues+internal_queues==deleted_queues);
     return 0;
 }

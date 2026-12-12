@@ -5,6 +5,7 @@ static char gallery_usb_root[] = "/tmp/aether-gallery-usb-XXXXXX";
 #include <assert.h>
 
 static bool intercom_closing;
+static TickType_t last_wait;
 bool app_intercom_closing(void) { return intercom_closing; }
 
 struct fake_queue { size_t capacity, size, count, head; unsigned char *data; };
@@ -20,7 +21,7 @@ BaseType_t xQueueSend(QueueHandle_t q, const void *data, TickType_t wait)
 }
 BaseType_t xQueueReceive(QueueHandle_t q, void *data, TickType_t wait)
 {
-    (void)wait; if (!q->count) return pdFALSE;
+    last_wait = wait; if (!q->count) return pdFALSE;
     memcpy(data, q->data + q->head * q->size, q->size); q->head = (q->head + 1) % q->capacity; --q->count; return pdTRUE;
 }
 BaseType_t xQueueOverwrite(QueueHandle_t q, const void *data)
@@ -214,6 +215,7 @@ static app_io_result_t load(app_io_handle_t io, const char *path)
 }
 static void destroy_io(app_io_handle_t io)
 {
+    vQueueDelete(io->wake);
     vQueueDelete(io->requests); vQueueDelete(io->results); vQueueDelete(io->saves); vQueueDelete(io->latest_save);
     vQueueDelete(io->usb_requests);vQueueDelete(io->quiesce_requests);vSemaphoreDelete(io->usb_control);
     free(io->save_batch); free(io);
@@ -233,7 +235,9 @@ static void test_usb_and_shutdown(app_io_handle_t io, const char *path)
     assert(aether_usb_bus_claim(AETHER_USB_BUS_HOST)==ESP_OK);
     assert(app_io_usb_set_enabled(io,true)==ESP_ERR_INVALID_STATE && !app_io_usb_storage_blocked(io));
     assert(aether_usb_bus_release(AETHER_USB_BUS_HOST)==ESP_OK);
+    wait_for_work(io);
     assert(app_io_usb_set_enabled(io,true)==ESP_OK&&app_io_usb_storage_blocked(io));
+    assert(io->wake->count == 1);
     assert(app_io_submit_request(io,&files)==ESP_ERR_INVALID_STATE&&storage_acquires==acquired);
     assert(app_io_quiesce_begin(io)==ESP_ERR_INVALID_STATE);
     app_io_cancel(io,71);
@@ -294,9 +298,13 @@ static void test_usb_and_shutdown(app_io_handle_t io, const char *path)
     assert(app_io_usb_set_enabled(io,true)==ESP_ERR_INVALID_STATE);
     assert(app_io_submit_request(io,&files)==ESP_ERR_INVALID_STATE);
     save(io,path,15000);app_io_cancel(io,72);
+    wait_for_work(io);
     assert(app_io_quiesce_wait(io,100)==ESP_OK&&!app_io_bookmark_pending(io));
+    assert(io->wake->count == 1);
+    wait_for_work(io);
     assert(app_io_quiesce_wait(io,100)==ESP_OK);
     assert(app_io_resume(io)==ESP_OK&&app_io_is_quiescing(io));
+    assert(io->wake->count == 1);
     assert(perform_control_request(io)&&!app_io_is_quiescing(io));
     assert(load(io,path).offset==15000);
     puts("PASS shutdown BEGIN is nonblocking and atomic against USB; WAIT closes media and drains last GUI bookmark; resume waits worker acknowledgment");
@@ -356,6 +364,29 @@ static void test_file_operations(app_io_handle_t io)
     assert(strlen(original) < 192 && strlen(local) < 192 && strlen(remote) < 192);
     static const char text[] = "File manager fixture\n";
     write_photo_fixture(nested, "作业.TXT", text, sizeof(text), 1234);
+
+    /* Matching names still require metadata: directories named as songs
+     * must not appear, while Files must include all ordinary names. */
+    char album[256], song[256], other[256];
+    fixture_path(album, nested, "Folder.MP3");
+    fixture_path(song, nested, "Music.M4a");
+    fixture_path(other, nested, "README");
+    assert(!mkdir(album, 0700));
+    write_photo_fixture(nested, "Music.M4a", text, sizeof(text), 1234);
+    write_photo_fixture(nested, "README", text, sizeof(text), 1234);
+    app_io_request_t list = {.operation = APP_IO_CATALOG, .filter = APP_IO_MUSIC};
+    strlcpy(list.path, nested, sizeof(list.path));
+    app_io_result_t catalog_result = run_file_job(io, &list);
+    assert(catalog_result.error == ESP_OK && catalog_result.count == 1 &&
+           !strcmp(catalog_result.entries[0].path, song) && !catalog_result.entries[0].directory);
+    app_io_result_free(&catalog_result);
+    list.filter = APP_IO_FILES;
+    catalog_result = run_file_job(io, &list);
+    assert(catalog_result.error == ESP_OK && catalog_result.count == 4 &&
+           catalog_result.entries[0].directory && !strcmp(catalog_result.entries[0].path, album));
+    app_io_result_free(&catalog_result);
+    assert(!unlink(other) && !unlink(song) && !rmdir(album));
+    puts("PASS Mixed directory keeps all Files entries and filters songs by name and type");
 
     app_io_request_t job = {.operation = APP_IO_SEARCH_FILES, .media_generation = file_tf_generation, .limit = 16};
     strlcpy(job.path, file_tf_root, sizeof(job.path));
@@ -440,9 +471,19 @@ int main(void)
            !safe_path("/sdcard//file") && !safe_path("/sdcard/./file") && !safe_path("/sdcard/a\\b"));
     app_io_handle_t io;
     assert(app_io_start((void *)1, NULL, NULL, NULL, &io) == ESP_OK);
+    wait_for_work(io);
+    assert(last_wait == 500 && !io->wake->count);
+    app_io_submit(io, APP_IO_FILES, 1);
+    app_io_submit(io, APP_IO_FILES, 2);
+    assert(io->wake->count == 1 && io->requests->count == 1);
+    wait_for_work(io);
+    io_request_t newest;
+    assert(!io->wake->count && xQueueReceive(io->requests, &newest, 0) && newest.request.generation == 2);
+    puts("PASS I/O idle fallback is 500 ms and queued catalog wakeups coalesce without losing the latest work");
     root_selections=0;switch_root_after_selection=true;
     app_io_request_t roots={.operation=APP_IO_FILES};
-    app_io_result_t roots_result={.operation=APP_IO_FILES};
+    app_io_result_t roots_result={.operation=APP_IO_FILES, .generation=newest.request.generation,
+                                  .request_id=newest.id};
     (void)perform_request(io,&roots,&roots_result);
     assert(root_selections==1&&!strcmp(roots_result.path,"/sdcard"));
     app_io_result_free(&roots_result);switch_root_after_selection=false;
@@ -484,6 +525,9 @@ int main(void)
     puts("PASS safe paths and immediate close/reopen SAVE-before-LOAD ordering");
     size_t before = writes;
     for (unsigned i = 0; i < 20; ++i) save(io, path, 5000 + i);
+    assert(io->wake->count == 1);
+    wait_for_work(io);
+    assert(last_wait == 50 && !io->wake->count);
     drain_bookmarks(io); result = load(io, path);
     assert(result.offset == 5019 && writes == before + 1);
     puts("PASS saturated save queue retains latest and coalesces NVS writes");
@@ -584,7 +628,9 @@ int main(void)
     io->audio=(void*)2;io->video=(void*)3;io->nes=(void*)4;
     audio_status.active=true;audio_status.state=AETHER_AUDIO_PLAYING;
     playback_stop_error=ESP_ERR_TIMEOUT;
+    wait_for_work(io);
     TickType_t release_at=ticks;assert(app_io_release_media(io)==ESP_OK&&ticks==release_at);
+    assert(io->wake->count == 1);
     bool release_pending=false;esp_err_t release_error=ESP_OK;
     assert(app_io_media_release_status(io,&release_pending,&release_error)==ESP_OK&&release_pending);
     intercom_closing = true;

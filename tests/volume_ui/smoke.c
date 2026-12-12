@@ -637,6 +637,8 @@ static void test_shutdown(app_ui_t *ui)
     assert(app_ui_quiesce_storage_begin(ui)==ESP_OK&&quiescing&&reader_saved&&!lvgl_locked&&ui->shutdown_overlay);
     assert(app_ui_input_blocked(ui));
     test_ui_shutdown_service(ui);capture("shutdown-preparing");
+    power_status.shutdown_stage=APP_POWER_SHUTDOWN_PERSIST;
+    test_ui_shutdown_service(ui);assert(find(ui->shutdown_overlay,"正在保存设置…"));
     assert(app_ui_quiesce_storage_wait(ui,1234)==ESP_OK);
     quiesce_wait_error=ESP_ERR_TIMEOUT;assert(app_ui_quiesce_storage_wait(ui,1234)==ESP_ERR_TIMEOUT);
     assert(app_ui_quiesce_storage_resume(ui)==ESP_OK&&resume_accepted);

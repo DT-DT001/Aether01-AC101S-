@@ -56,6 +56,7 @@
 #include "nvs_flash.h"
 #include "app_theme.h"
 #include "sdkconfig.h"
+#include <stdlib.h>
 #ifdef AETHER_CODEC_SELFTEST
 #include "aether_codec_check.h"
 #endif
@@ -156,6 +157,7 @@ static bool standby_audio_busy(void *player)
 typedef struct {
     bool active, storage_gate, lease_gate, wifi_enabled, bluetooth_audio_requested, bluetooth_hid_requested, clock_pending;
     bool ui_resume_requested;
+    uint8_t wifi_retries;
     bool peripherals_parked, restore_render, restore_touch, restore_touch_input;
     uint32_t clock_revision;
 } shutdown_context_t;
@@ -290,7 +292,8 @@ static esp_err_t prepare_shutdown(void *context,app_power_shutdown_stage_t stage
             }
             if(s_wifi) {
                 aether_wifi_status_t wifi;error=aether_wifi_get_status(s_wifi,&wifi);if(error!=ESP_OK) return error;
-                pending=pending || wifi.persistence_pending || wifi.enabled || wifi.state!=AETHER_WIFI_OFF;
+                pending=pending || wifi.persistence_pending || wifi.peer_radio ||
+                        wifi.enabled || wifi.state!=AETHER_WIFI_OFF;
             }
             if(bluetooth) {
                 aether_bluetooth_status_t bt;error=aether_bluetooth_get_status(bluetooth,&bt);if(error!=ESP_OK) return error;
@@ -339,14 +342,21 @@ static esp_err_t prepare_shutdown(void *context,app_power_shutdown_stage_t stage
         if(state->bluetooth_audio_requested && bluetooth) {
             esp_err_t result=aether_bluetooth_set_enabled(bluetooth,true);
             if(result!=ESP_OK) ESP_LOGW(TAG,"shutdown cancel Bluetooth enable: %s",esp_err_to_name(result));
+            state->bluetooth_audio_requested=false;
         }
         if (state->bluetooth_hid_requested && bluetooth) {
             const esp_err_t result = aether_bluetooth_hid_set_enabled(bluetooth, true);
             if (result != ESP_OK) ESP_LOGW(TAG, "shutdown cancel Bluetooth HID enable: %s", esp_err_to_name(result));
+            state->bluetooth_hid_requested=false;
         }
         if(state->wifi_enabled && s_wifi) {
             esp_err_t result=aether_wifi_set_enabled(s_wifi,true);
-            if(result!=ESP_OK) ESP_LOGW(TAG,"shutdown cancel Wi-Fi enable: %s",esp_err_to_name(result));
+            if(result!=ESP_OK) {
+                ESP_LOGW(TAG,"shutdown cancel Wi-Fi enable: %s",esp_err_to_name(result));
+                /* An outstanding radio owner can make enqueue transiently
+                 * busy. Bound retries so the UI remains usable on failure. */
+                if (++state->wifi_retries <= 3) return result;
+            } else ESP_LOGI(TAG, "shutdown cancel Wi-Fi restart queued");
         }
         state->active=false;
         return error;
@@ -387,26 +397,18 @@ static void check_flash_capacity(void)
     esp_err_t err = esp_flash_get_size(NULL, &size);
     if (err != ESP_OK) { ESP_LOGW(TAG, "flash capacity unavailable: %s", esp_err_to_name(err)); return; }
     esp_flash_read_id(NULL, &id);
-    ESP_LOGI(TAG, "Flash JEDEC 0x%06lx, detected %lu MiB", (unsigned long)id,
-             (unsigned long)(size / (1024U * 1024U)));
-    if (size < 64U * 1024U * 1024U) ESP_LOGW(TAG, "expected 64 MiB flash");
+    const unsigned long detected_mib = size / (1024U * 1024U);
+    const unsigned long configured_mib = strtoul(CONFIG_ESPTOOLPY_FLASHSIZE, NULL, 10);
+    ESP_LOGI(TAG, "Flash JEDEC 0x%06lx, detected %lu MiB", (unsigned long)id, detected_mib);
+    if (detected_mib < configured_mib) {
+        ESP_LOGW(TAG, "expected %lu MiB flash for this build", configured_mib);
+    }
     if (size > 16U * 1024U * 1024U) {
         uint8_t probe[16];
         err = esp_flash_read(NULL, probe, size - 4096U, sizeof(probe));
         ESP_LOGI(TAG, "read-only high-address flash probe @0x%08lx: %s",
                  (unsigned long)(size - 4096U), esp_err_to_name(err));
     }
-}
-
-static esp_err_t init_nvs(void)
-{
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
-        err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "erase incompatible NVS");
-        err = nvs_flash_init();
-    }
-    return err;
 }
 
 enum {
@@ -631,7 +633,11 @@ void app_main(void)
     esp_log_level_set("display_perf", ESP_LOG_WARN);
     esp_log_level_set("touch_perf", ESP_LOG_WARN);
 #endif
-    ESP_ERROR_CHECK(init_nvs());
+    const esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS unavailable (%s), retaining configuration", esp_err_to_name(nvs_err));
+        return;
+    }
     check_flash_capacity();
 #if CONFIG_SPIRAM
     const size_t psram_size = esp_psram_get_size();
@@ -793,7 +799,7 @@ void app_main(void)
 #endif
     ESP_LOGI(TAG, "one-shot video probe: %s", esp_err_to_name(app_video_probe_start(s_ui, probe_followup, NULL)));
 #endif
-#if defined(AETHER_RADIO_SELFTEST) && !defined(AETHER_VIDEO_AUTOPROBE)
+#if defined(AETHER_RADIO_SELFTEST) && !defined(AETHER_VIDEO_AUTOPROBE) && !defined(AETHER_UI_SELFTEST)
     const esp_err_t radio_diag = app_radio_diagnostic_start(app_audio_system_bluetooth(), s_wifi);
     ESP_LOGI(TAG, "radio budget diagnostic: %s", esp_err_to_name(radio_diag));
 #endif

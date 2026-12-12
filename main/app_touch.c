@@ -5,6 +5,9 @@
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
 #include "esp_timer.h"
+#ifdef ESP_PLATFORM
+#include "driver/gpio.h"
+#endif
 
 #define TOUCH_STALE_US 1800000LL
 #define TOUCH_UNMATCHED_IRQ_US 64000LL
@@ -199,6 +202,27 @@ static void touch_interrupt(esp_lcd_touch_handle_t touch)
     lvgl_port_task_wake(LVGL_PORT_EVENT_TOUCH, ctx->indev);
 }
 
+#ifdef ESP_PLATFORM
+static void touch_gpio_interrupt(void *arg)
+{
+    touch_interrupt(arg);
+}
+#endif
+
+static esp_err_t register_touch_irq(esp_lcd_touch_handle_t touch)
+{
+#ifdef ESP_PLATFORM
+    /* TE and the power manager share the ISR service. The generic helper
+     * always reinstalls it, even if it is already running. CST9220 has
+     * already set up the pin and selected its active edge. */
+    touch->config.user_data = &s_touch;
+    esp_err_t err = gpio_isr_handler_add(touch->config.int_gpio_num, touch_gpio_interrupt, touch);
+    if (err == ESP_OK) touch->config.interrupt_callback = touch_interrupt;
+    if (err != ESP_ERR_INVALID_STATE) return err;
+#endif
+    return esp_lcd_touch_register_interrupt_callback_with_data(touch, touch_interrupt, &s_touch);
+}
+
 void app_touch_set_enabled(lv_indev_t *indev, bool enabled)
 {
     if (!indev) return;
@@ -257,7 +281,7 @@ lv_indev_t *app_touch_add(lv_display_t *display, esp_lcd_touch_handle_t touch,
          * a transient I2C error can recover without another physical touch. */
         lv_timer_set_period(lv_indev_get_read_timer(indev), 8);
         if (touch->config.int_gpio_num != GPIO_NUM_NC) {
-            esp_err_t err = esp_lcd_touch_register_interrupt_callback_with_data(touch, touch_interrupt, &s_touch);
+            esp_err_t err = register_touch_irq(touch);
             if (err != ESP_OK) ESP_LOGW("app_touch", "IRQ unavailable, using polling: %s", esp_err_to_name(err));
         }
         atomic_store(&s_touch_registered, true);

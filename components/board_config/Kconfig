@@ -89,4 +89,14 @@ menu "Aether01 board configuration"
             Controls initialization and sampling. AC101S sensors remain
             supplied by the RTC LDO through VCC_RTC/SS_VDD.
 
+    config AETHER_QMI_SHUTDOWN_RPU_TEST
+        bool "Test QMI8658 I2C pull-ups off at software shutdown"
+        depends on AETHER_ENABLE_SENSORS
+        default n
+        help
+            Bench test for AC101S boards with an RTC-powered QMI8658 and
+            verified off-state bias from the switched ESP_3V3 pull-up rail.
+            The firmware checks TG29 output discharge before the test and
+            restores the internal pull-ups on startup or failed shutdown.
+
 endmenu

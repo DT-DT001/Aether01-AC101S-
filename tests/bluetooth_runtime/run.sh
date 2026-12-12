@@ -17,6 +17,7 @@ fi
     -fsanitize=address,undefined -pthread -DCONFIG_BT_HID_DEVICE_ENABLED=1 \
     -I "$test_root/stubs" -I "$root/tests/bluetooth_hid/stubs" -I "$root/tests/player/stubs" -I "$idf_api" \
     -I "$root/components/aether_bluetooth/include" -I "$root/components/aether_bluetooth" \
+    -I "$root/components/aether_radio_guard/include" "$root/components/aether_radio_guard/aether_radio_guard.c" \
     "$test_root/bluetooth_test.c" "$root/components/aether_bluetooth/bt_pcm.c" \
     "$root/components/aether_bluetooth/bt_hid.c" "$root/components/aether_bluetooth/bt_hid_reports.c" \
     -o "$output/bluetooth_test"

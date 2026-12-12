@@ -5,14 +5,19 @@
 
 static uint16_t project, chip = CST9220_CHIP_ID, mode;
 static uint8_t report[CST9220_REPORT_LEN];
-static unsigned acknowledgements, reads, removes;
+static unsigned acknowledgements, reads, removes, reset_configs;
 static esp_err_t ack_error, read_error;
 static bool acknowledgement_pending;
 static uint16_t commands[32];
 static size_t command_count;
 
 void vTaskDelay(TickType_t ticks) { (void)ticks; }
-esp_err_t gpio_config(const gpio_config_t *config) { assert(config->pin_bit_mask); return ESP_OK; }
+esp_err_t gpio_config(const gpio_config_t *config)
+{
+    assert(config->pin_bit_mask);
+    if (config->pin_bit_mask & (1ULL << 16)) ++reset_configs;
+    return ESP_OK;
+}
 esp_err_t gpio_set_level(int pin, int level) { (void)level; assert(pin == 16); return ESP_OK; }
 esp_err_t gpio_reset_pin(int pin) { assert(pin == 16 || pin == 7); return ESP_OK; }
 esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus, const i2c_device_config_t *config,
@@ -283,8 +288,19 @@ int main(void)
     puts("PASS corrupt active coordinates return error without fake release; explicit released IDs retire from mixed bad snapshots");
     check_report_sequence();
     puts("PASS report freshness, unchanged coordinates, cached/invalid reports, release with failed ACK and sequence wrap");
-    chip = 0x9217;
     esp_lcd_touch_config_t config = {.x_max = 480, .y_max = 480, .rst_gpio_num = 16, .int_gpio_num = 7};
+    esp_lcd_touch_handle_t owned = NULL;
+    const unsigned previous = reset_configs;
+    command_count = 0;
+    assert(cst9220_new_with_reset_output((void *)1, &config, &owned) == ESP_OK);
+    for (unsigned i = 0; i < 100; ++i) {
+        command_count = 0;
+        assert(owned->enter_sleep(owned) == ESP_OK);
+        assert(owned->exit_sleep(owned) == ESP_OK);
+    }
+    assert(reset_configs == previous && owned->del(owned) == ESP_OK);
+    puts("PASS 100 CST9220 sleep/wake cycles reuse board-owned reset output");
+    chip = 0x9217;
     esp_lcd_touch_handle_t touch = NULL; unsigned before = removes; command_count = 0;
     assert(cst9220_new((void *)1, &config, &touch) == ESP_ERR_INVALID_RESPONSE && !touch && removes == before + 1);
     puts("PASS dual-point status 6/7, 4-bit tracking IDs, release clearing, bounds, read/ACK errors, wake page restoration, chip rejection");

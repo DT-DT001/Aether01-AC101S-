@@ -21,9 +21,9 @@ static void snapshot(const char *phase, aether_bluetooth_handle_t bt, aether_wif
         (unsigned)heap_caps_get_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
 }
 
-void app_radio_diagnostic_run(aether_bluetooth_handle_t bt, aether_wifi_handle_t wifi, bool keep_enabled)
+bool app_radio_diagnostic_run(aether_bluetooth_handle_t bt, aether_wifi_handle_t wifi, bool keep_enabled)
 {
-    if (!bt || !wifi) { ESP_LOGW(TAG, "missing radio service"); return; }
+    if (!bt || !wifi) { ESP_LOGW(TAG, "missing radio service"); return false; }
     bool qualified = false;
     snapshot("before", bt, wifi);
     esp_err_t error = aether_bluetooth_set_enabled(bt, true);
@@ -79,7 +79,7 @@ void app_radio_diagnostic_run(aether_bluetooth_handle_t bt, aether_wifi_handle_t
     }
     if (keep_enabled && qualified) {
         snapshot("retained for media coexistence", bt, wifi);
-        return;
+        return true;
     }
     const esp_err_t wifi_off = aether_wifi_set_enabled(wifi, false);
     const esp_err_t bt_off = aether_bluetooth_set_enabled(bt, false);
@@ -93,6 +93,8 @@ void app_radio_diagnostic_run(aether_bluetooth_handle_t bt, aether_wifi_handle_t
         bt_off == ESP_OK && wifi_off == ESP_OK && !b.enabled && !w.enabled &&
         b.state == AETHER_BT_OFF && w.state == AETHER_WIFI_OFF, bt_off, wifi_off);
     snapshot("cleanup result", bt, wifi);
+    return qualified && bt_off == ESP_OK && wifi_off == ESP_OK && !b.enabled && !w.enabled &&
+        b.state == AETHER_BT_OFF && w.state == AETHER_WIFI_OFF;
 }
 
 static struct { aether_bluetooth_handle_t bt; aether_wifi_handle_t wifi; } s_diagnostic;

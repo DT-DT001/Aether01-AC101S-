@@ -293,6 +293,8 @@ esp_err_t tg29_set_rail_enabled(tg29_handle_t handle, tg29_rail_t rail, bool ena
 esp_err_t tg29_set_ldo_voltage(tg29_handle_t handle, tg29_rail_t rail, uint16_t millivolts);
 
 esp_err_t tg29_get_power_state(tg29_handle_t handle, tg29_power_state_t *state);
+/** Read the TG29 global DCDC/LDO off-discharge enable without changing it. */
+esp_err_t tg29_get_off_discharge_enabled(tg29_handle_t handle, bool *enabled);
 /** Pure register reads under the PMIC recursive mutex; never enables ADC,
  * gauge, detection or charging. An I2C/mutex/argument failure clears *state.
  * Reported presence requires detection enabled; the TG29 does not expose a

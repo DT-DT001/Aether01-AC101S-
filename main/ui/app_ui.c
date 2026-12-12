@@ -65,6 +65,16 @@ void app_ui_label_fmt(lv_obj_t *label, const char *format, ...)
     va_end(arguments);
 }
 
+static uint32_t service_period_ms(const app_ui_t *ui, bool playing, bool releasing, esp_err_t release_error)
+{
+    /* The fast cadence exists to adopt completed frames and return touch
+     * ownership promptly. Paused decoders and failed releases have no frames. */
+    if (playing || ui->touch_restore_pending) return 8;
+    if (ui->io_complete) return 16;
+    if (ui->media_active || (releasing && release_error == ESP_OK)) return 32;
+    return 100;
+}
+
 void app_ui_clear_timer(app_ui_t *ui)
 {
     if (ui && ui->timer) {
@@ -174,6 +184,19 @@ void app_ui_queue_user_key(void *context, int64_t pressed_at_us)
     }
     portEXIT_CRITICAL(&ui->media_control_lock);
 }
+
+/* The power task can suspend the LVGL timer between a long press and its
+ * dispatch. Consume that request without disarming this page on wake. */
+static inline void reset_user_key_window(app_ui_t *ui)
+{
+    portENTER_CRITICAL(&ui->media_control_lock);
+    if (ui->user_key_exit_pending && ui->user_key_requested_generation == ui->page_generation)
+        ui->user_key_exit_armed = true;
+    ui->user_key_exit_pending = false;
+    ui->user_key_armed_at_us = esp_timer_get_time();
+    portEXIT_CRITICAL(&ui->media_control_lock);
+}
+
 static void service_user_key(app_ui_t *ui)
 {
     portENTER_CRITICAL(&ui->media_control_lock);
@@ -233,6 +256,7 @@ lv_obj_t *app_ui_begin_page(app_ui_t *ui, const char *title)
     lv_obj_set_size(back, 48, 44);
     lv_obj_align(back, LV_ALIGN_TOP_LEFT, APP_HEADER_SIDE_INSET, APP_HEADER_TOP_INSET);
     lv_obj_set_style_radius(back, 14, 0);
+    lv_obj_set_style_shadow_width(back, 0, 0);
     lv_obj_set_style_bg_color(back, lv_color_hex(app_theme_background(0x232842)), 0);
     lv_obj_add_event_cb(back, back_event_cb, LV_EVENT_CLICKED, ui);
     app_ui_add_text(back, LV_SYMBOL_LEFT, LV_ALIGN_CENTER, 0, 0, 0xBFD7FF,
@@ -271,6 +295,7 @@ static const char *shutdown_stage_name(app_power_shutdown_stage_t stage)
     case APP_POWER_SHUTDOWN_QUIESCE: return "停止采样";
     case APP_POWER_SHUTDOWN_SENSORS: return "传感器低功耗";
     case APP_POWER_SHUTDOWN_FINALIZE: return "保存与卸载 TF";
+    case APP_POWER_SHUTDOWN_PERSIST: return "保存设置";
     case APP_POWER_SHUTDOWN_POWER_OFF: return "关闭电源";
     case APP_POWER_SHUTDOWN_CANCEL: return "恢复运行";
     default: return "准备";
@@ -296,50 +321,47 @@ static void shutdown_overlay_show(app_ui_t *ui)
     lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
 }
 
-static void app_ui_shutdown_service(app_ui_t *ui)
+static void app_ui_shutdown_service(app_ui_t *ui, const app_power_status_t *status)
 {
-    app_power_status_t status;
-    if (app_power_get_status(ui->power, &status) != ESP_OK) return;
     const bool io_ready = !app_io_is_quiescing(ui->io);
     /* This ACK must not depend on power recovery: CANCEL waits for it before
      * it can clear shutdown_recovering. Admission stays blocked separately. */
     if (atomic_load(&ui->storage_resume_pending) && io_ready)
         atomic_store(&ui->storage_resume_pending, false);
-    if (status.shutdown_recovering) {
+    if (status->shutdown_recovering) {
         shutdown_overlay_show(ui);
-        app_ui_media_control_gate(ui, true, true);
         app_ui_label_fmt(lv_obj_get_child(ui->shutdown_overlay, 0),
             "关机已取消，正在恢复资源…\n%s",
-            status.shutdown_cancel_error != ESP_OK ? esp_err_to_name(status.shutdown_cancel_error) :
-                status.sensor_restore_error != ESP_OK ? esp_err_to_name(status.sensor_restore_error) : "请稍候");
+            status->shutdown_cancel_error != ESP_OK ? esp_err_to_name(status->shutdown_cancel_error) :
+                status->sensor_restore_error != ESP_OK ? esp_err_to_name(status->sensor_restore_error) : "请稍候");
         return;
     }
     if (io_ready && ui->shutdown_overlay &&
-        status.shutdown_state != APP_POWER_SHUTDOWN_PREPARING &&
-        status.shutdown_state != APP_POWER_SHUTDOWN_REQUESTED) {
+        status->shutdown_state != APP_POWER_SHUTDOWN_PREPARING &&
+        status->shutdown_state != APP_POWER_SHUTDOWN_REQUESTED) {
         lv_obj_delete(ui->shutdown_overlay);
         ui->shutdown_overlay = NULL;
-        app_ui_media_control_gate(ui, false, true);
     }
-    if (status.shutdown_state == APP_POWER_SHUTDOWN_PREPARING) {
+    if (status->shutdown_state == APP_POWER_SHUTDOWN_PREPARING) {
         ui->shutdown_failure_shown = false;
         if (ui->shutdown_overlay) app_ui_label_fmt(lv_obj_get_child(ui->shutdown_overlay, 0),
-            "正在%s…", shutdown_stage_name(status.shutdown_stage));
-    } else if (status.shutdown_state == APP_POWER_SHUTDOWN_REQUESTED) {
+            "正在%s…", shutdown_stage_name(status->shutdown_stage));
+    } else if (status->shutdown_state == APP_POWER_SHUTDOWN_REQUESTED) {
         if (ui->shutdown_overlay) app_ui_label_text(lv_obj_get_child(ui->shutdown_overlay, 0), "正在关闭电源…");
-    } else if (status.shutdown_state == APP_POWER_SHUTDOWN_FAILED &&
-               !ui->shutdown_failure_shown && !app_io_is_quiescing(ui->io)) {
-        ui->shutdown_failure_shown = true;
+    } else if (status->shutdown_state == APP_POWER_SHUTDOWN_FAILED &&
+               !ui->shutdown_failure_shown && io_ready) {
         lv_obj_t *notice = app_ui_modal_msgbox(ui->screen);
+        if (!notice) return;
+        ui->shutdown_failure_shown = true;
         lv_obj_set_width(notice, 400);
         lv_obj_center(notice);
         lv_obj_set_style_text_font(notice, app_ui_chinese_font(), 0);
         lv_obj_t *title = lv_msgbox_add_title(notice, "关机未完成，保持开机");
         lv_obj_set_style_text_font(title, app_ui_chinese_font_size(24), 0);
         lv_msgbox_add_text_fmt(notice, "步骤：%s\n原因：%s%s%s\n%s",
-            shutdown_stage_name(status.shutdown_stage), esp_err_to_name(status.shutdown_error),
-            status.sensor_restore_error != ESP_OK ? "\n传感器恢复失败：" : "",
-            status.sensor_restore_error != ESP_OK ? esp_err_to_name(status.sensor_restore_error) : "",
+            shutdown_stage_name(status->shutdown_stage), esp_err_to_name(status->shutdown_error),
+            status->sensor_restore_error != ESP_OK ? "\n传感器恢复失败：" : "",
+            status->sensor_restore_error != ESP_OK ? esp_err_to_name(status->sensor_restore_error) : "",
             app_io_usb_storage_blocked(ui->io) ? "请先在电脑弹出U盘并关闭虚拟U盘开关。" :
                 "请检查 TF 卡和设备状态后重试；媒体保持停止。");
         lv_obj_t *close = lv_msgbox_add_footer_button(notice, "知道了");
@@ -375,14 +397,15 @@ static void service_timer(lv_timer_t *timer)
     esp_err_t release_error = ESP_OK;
     (void)app_io_media_release_status(ui->io, &releasing, &release_error);
     app_power_status_t input_power = {0};
-    const bool power_blocked = app_power_get_status(ui->power,&input_power) != ESP_OK ||
+    const bool have_power = app_power_get_status(ui->power, &input_power) == ESP_OK;
+    const bool power_blocked = !have_power ||
         input_power.shutdown_recovering || input_power.shutdown_state == APP_POWER_SHUTDOWN_PREPARING ||
         input_power.shutdown_state == APP_POWER_SHUTDOWN_REQUESTED;
-    app_ui_media_control_gate(ui, releasing || ui->io_media_pending || power_blocked || app_intercom_busy() ||
-        app_io_usb_storage_blocked(ui->io), false);
+    app_ui_media_control_gate(ui, releasing || ui->io_media_pending || power_blocked ||
+        app_ui_input_blocked(ui) || app_intercom_busy() || app_io_usb_storage_blocked(ui->io), false);
     if (releasing && !power_blocked) {
         if (!ui->media_release_notice) {
-            ui->media_release_notice = app_ui_add_text(ui->screen, "", LV_ALIGN_BOTTOM_RIGHT, -12, -8,
+            ui->media_release_notice = app_ui_add_text(ui->screen, "", LV_ALIGN_BOTTOM_RIGHT, -36, -18,
                 0xFFD180, &lv_font_montserrat_20);
             lv_obj_set_size(ui->media_release_notice, 32, 26);
             lv_obj_set_style_text_align(ui->media_release_notice,LV_TEXT_ALIGN_CENTER,0);
@@ -395,7 +418,7 @@ static void service_timer(lv_timer_t *timer)
     }
     app_ui_media_control_process(ui);
     bool measuring_media = false;
-    app_ui_shutdown_service(ui);
+    if (have_power) app_ui_shutdown_service(ui, &input_power);
     app_utilities_alarm_ui(ui);
     if (ui->media_active) {
         aether_video_status_t video;
@@ -417,7 +440,7 @@ static void service_timer(lv_timer_t *timer)
         ui->display_retry_at = lv_tick_get() + 250;
         lv_obj_invalidate(ui->screen);
     }
-    if (ui->media_active) app_frames_present(ui->frames, ui->app_obj[0]);
+    if (ui->media_active && !asleep) app_frames_present(ui->frames, ui->app_obj[0]);
     if (ui->touch_restore_pending &&
         (!ui->nes || aether_nes_stop_wait(ui->nes, 0) == ESP_OK)) {
         ui->touch_restore_pending = false;
@@ -426,8 +449,7 @@ static void service_timer(lv_timer_t *timer)
             app_touch_set_enabled(ui->touch_indev, true);
         }
     }
-    lv_timer_set_period(timer, ui->media_active || ui->io_complete ||
-                                ui->touch_restore_pending || releasing ? 8 : 100);
+    lv_timer_set_period(timer, service_period_ms(ui, measuring_media && !asleep, releasing, release_error));
 }
 
 esp_err_t app_ui_quiesce_storage_begin(app_ui_t *ui)
@@ -473,6 +495,7 @@ void app_ui_screen_suspend(void *context, bool suspended)
 {
     app_ui_t *ui = context;
     if (!ui || atomic_exchange(&ui->screen_suspended, suspended) == suspended) return;
+    reset_user_key_window(ui);
     if (suspended) {
         app_ui_media_control_gate(ui, true, true);
         app_display_metrics_set_active(false);

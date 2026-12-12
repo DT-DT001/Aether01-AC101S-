@@ -60,6 +60,7 @@ esp_err_t tg29_configure_key_wakeup(tg29_handle_t);
 esp_err_t tg29_get_key_events(tg29_handle_t, uint8_t *);
 esp_err_t tg29_request_power_off(tg29_handle_t);
 esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t, bool);
+esp_err_t qmi8658a_prepare_power_off(qmi8658a_handle_t, bool);
 esp_err_t dps368_set_sleep(dps368_handle_t, bool);
 void lv_obj_invalidate(lv_obj_t *);
 lv_obj_t *lv_display_get_screen_active(lv_display_t *);

@@ -1339,6 +1339,22 @@ int main(void)
     assert(!pmic->mutex->depth);
     puts("PASS board voltage encoding/readback, safe baseline and rail masks");
 
+    const unsigned before_off_discharge = write_count;
+    bool off_discharge = false;
+    chip.reg[0x10] = 0xFF;
+    assert(tg29_get_off_discharge_enabled(pmic, &off_discharge) == ESP_OK && off_discharge);
+    chip.reg[0x10] &= (uint8_t)~0x04U;
+    assert(tg29_get_off_discharge_enabled(pmic, &off_discharge) == ESP_OK && !off_discharge);
+    off_discharge = true;
+    fail_read_reg = 0x10;
+    fail_read_occurrence = reads[0x10] + 1;
+    assert(tg29_get_off_discharge_enabled(pmic, &off_discharge) == ESP_FAIL && !off_discharge);
+    off_discharge = true;
+    fail_mutex_take = true;
+    assert(tg29_get_off_discharge_enabled(pmic, &off_discharge) == ESP_ERR_TIMEOUT && !off_discharge);
+    assert(write_count == before_off_discharge && !pmic->mutex->depth);
+    puts("PASS shutdown diagnostic reads the global discharge bit without writing or reusing stale state");
+
     /* Optional loads may be off while the ALDO2 compatibility rail stays on. */
     reset_chip();
     profile = board_profile();

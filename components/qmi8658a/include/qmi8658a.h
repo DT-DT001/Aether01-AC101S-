@@ -49,6 +49,10 @@ esp_err_t qmi8658a_set_gyro_bias(qmi8658a_handle_t handle, const float bias_dps[
  * false restores the pre-sleep configuration, including after a partial error.
  * Register retention allows recovery without resetting the always-powered IC. */
 esp_err_t qmi8658a_set_sleep(qmi8658a_handle_t handle, bool sleep);
+/** Full software shutdown after quiescing sampling. The diagnostic may
+ * disable only SDA/SCL pull-ups when enabled at build time and requested
+ * by the board after checking the switched rail's discharge setting. */
+esp_err_t qmi8658a_prepare_power_off(qmi8658a_handle_t handle, bool disable_i2c_pullups);
 
 #ifdef __cplusplus
 }

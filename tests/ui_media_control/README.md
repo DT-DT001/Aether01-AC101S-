@@ -19,3 +19,9 @@ release pending and retry errors through an IO completion, caption reuse and
 cleanup, continued gates during queued IO, shutdown/recovery/failed status
 snapshots, and one-shot generation-bound user-key navigation. Ending USB
 ownership reopens the shared gate on the next actual service tick.
+
+The transient-owner test blocks an actual producer thread at queue insertion
+and lets the UI enter and leave each temporary gate before it resumes. Across
+100 runs the old command must be discarded and the next fresh command must
+be dispatched. Separate cadence checks exercise active frames, touch
+restoration, pending IO, paused media, release retry and idle service periods.

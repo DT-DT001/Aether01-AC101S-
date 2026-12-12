@@ -6,13 +6,19 @@ S31 radio libraries; this does not depend on an external ESP32-S3 module. The
 default IDF Wi-Fi Remote secondary-interface settings do not replace these
 native calls while local Wi-Fi is enabled.
 
-Wireless starts OFF without creating its 8KiB owner task. The first enable
-request creates it; allocation failure is visible and can be retried. Status
+Wireless starts OFF without creating its 8KiB owner task. Once startup
+guards are installed the application restores the saved ON/OFF setting.
+The first enable request creates it. Allocation failure is visible and can
+be retried. Status
 and remembered-network availability work before first enable. Scan/connect/
 disconnect return invalid-state while OFF. Forget can create the owner without
 turning on RF so a stored credential is safely erased. After first creation,
 the owner remains available while OFF to finish deferred persistence.
-The LVGL page can enable/disable, asynchronously scan up
+When the station has no pending deadline or write it blocks on its command
+queue. The 32-slot task-only command queue prefers PSRAM and falls back to
+internal memory. The owner stack remains internal for NVS and radio operations.
+Power changes, ESP-NOW lease changes and deferred preference updates
+wake it explicitly. The LVGL page can enable/disable, asynchronously scan up
 to 16 visible APs, inspect SSID/RSSI/security, enter a password with the native
 LVGL keyboard, connect/disconnect, display IPv4 and forget a remembered network.
 Open and WPA/WPA2/WPA3 personal modes are supported; enterprise, WEP, hidden
@@ -26,6 +32,18 @@ reconnection stops after five retries at 1/2/4/8/16s. Explicit disconnect/forget
 cancels automatic reconnection. Driver/event errors remain visible and a toggle
 cycle can retry initialization. Turning Wi-Fi OFF stops/deinitializes only the
 Wi-Fi driver, preserving the global event loop and Bluetooth controller.
+
+A manual scan takes priority over an offline saved-network retry. It preserves
+credentials while waiting for the current association to release. LOST_IP
+and association timeout use the same bounded two-second disconnect rule.
+Delayed DHCP during backoff cannot re-open a canceled link. A missing
+STA_START notification fails after five seconds so the switch can be retried.
+A DHCP event must match the current netif address and AP before the page
+shows a connection or credentials are saved. If the driver temporarily cannot
+provide these records, the owner rechecks within the original association
+deadline. Disconnect, loss of IP, a different AP or power-off cancels the check.
+Station startup and Bluetooth controller startup share a bounded admission
+guard. Normal traffic uses ESP-IDF coexistence and never acquires this guard.
 
 The component supplies a bounded native-driver initialization budget: four
 static RX buffers with BA window four, four static TX buffers, 12 dynamic RX,

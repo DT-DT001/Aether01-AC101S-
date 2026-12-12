@@ -33,7 +33,9 @@
 #include "freertos/task.h"
 #include "app_ui_selftest_mic.h"
 #include "app_ui_selftest_files.h"
-#include "app_ui_selftest_nes.h"
+#ifdef AETHER_RADIO_SELFTEST
+#include "app_radio_diagnostic.h"
+#endif
 
 #ifndef AETHER_UI_SELFTEST_ROUNDS
 #define AETHER_UI_SELFTEST_ROUNDS 8
@@ -41,6 +43,7 @@
 #ifndef AETHER_UI_SELFTEST_SILENT
 #define AETHER_UI_SELFTEST_SILENT 0
 #endif
+#include "app_ui_selftest_nes.h"
 enum { ROUNDS = AETHER_UI_SELFTEST_ROUNDS, DRAWER_BACK_ROUND = 2, PAGE_TIMEOUT_MS = 5000, POLL_MS = 40 };
 static const char *const TAG = "ui_selftest";
 static const uint32_t external_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
@@ -1431,7 +1434,8 @@ static void report_sensors(route_id_t id)
                  imu->gyro_bias_valid, imu->gyro_stationary);
         report_imu_window();
     } else {
-        ESP_LOGI(TAG, "SENSOR DPS368 pressure_pa=%d temperature_centi_c=%d",
+        ESP_LOGI(TAG, "SENSOR barometer id=0x%02X extended=%u pressure_pa=%d temperature_centi_c=%d",
+                 sample.barometer.product_id, (unsigned)sample.barometer.extended_compensation,
                  (int)sample.barometer.pressure_pa, (int)(sample.barometer.temperature_c * 100));
     }
 }
@@ -1481,7 +1485,7 @@ static bool test_routes(probe_t *probe, unsigned round)
             return false;
         }
         if (round == 1) {
-            pause_ms(160);
+            pause_ms(i == PRESSURE || i == MOTION ? 550 : 160);
             report_sensors((route_id_t)i);
         }
         const bool stress_music = !AETHER_UI_SELFTEST_SILENT && i == MUSIC &&
@@ -1819,7 +1823,8 @@ static bool test_nested_routes(probe_t *probe, unsigned round)
         if (!open_drawer_tile(probe, test->parent, true)) return false;
         bool level_zeroed = false;
         if (round == 1 && test->parent == MOTION) {
-            for (unsigned attempt = 0; attempt < 15 && !level_zeroed; ++attempt) {
+            uint32_t first_sample = 0;
+            for (unsigned attempt = 0; attempt < 30 && !level_zeroed; ++attempt) {
                 app_telemetry_snapshot_t sample;
                 app_telemetry_get(&sample);
                 float reference[4];
@@ -1827,7 +1832,13 @@ static bool test_nested_routes(probe_t *probe, unsigned round)
                 if (sample.imu_error == ESP_OK && !sample.gyro_calibrating &&
                     sample.imu_updated_ms && now - sample.imu_updated_ms <= 250 &&
                     app_motion_level_reference(sample.imu.accel_mps2, reference)) {
-                    level_zeroed = tap_game_button(probe, "姿态归零");
+                    /* Do not use the initial settling frame as a reference. */
+                    if (!first_sample) first_sample = sample.imu_updated_ms;
+                    if (sample.imu_updated_ms - first_sample >= 180) {
+                        level_zeroed = tap_game_button(probe, "姿态归零");
+                        ESP_LOGI(TAG, "CHECK zero pointer=%u accepted=%u", level_zeroed,
+                                 page_has_label(probe, "已归零"));
+                    }
                 }
                 if (!level_zeroed) pause_ms(POLL_MS);
             }
@@ -1844,7 +1855,7 @@ static bool test_nested_routes(probe_t *probe, unsigned round)
         }
         if (level_zeroed) {
             bool centered = false;
-            for (unsigned attempt = 0; attempt < 10 && !centered; ++attempt) {
+            for (unsigned attempt = 0; attempt < 25 && !centered; ++attempt) {
                 centered = page_has_label(probe, "已水平");
                 if (!centered) pause_ms(POLL_MS);
             }
@@ -2156,6 +2167,16 @@ static void test_task(void *context)
         aether_audio_player_set_persistence_guard(probe.ui->audio_player, keep_music_preferences, NULL);
     app_audio_system_set_persistence_guard(keep_music_preferences, NULL);
     pause_ms(1500);
+#if defined(AETHER_RADIO_SELFTEST) && !defined(AETHER_VIDEO_AUTOPROBE)
+    /* Finish the joint scan before visiting apps which lease the radio.
+     * Use the service APIs, not the persistent Settings toggles. */
+    const uint32_t saved_timeout = app_power_get_timeout(probe.ui->power);
+    app_power_set_timeout(probe.ui->power, 120, false);
+    const bool radio_ok = app_radio_diagnostic_run(app_audio_system_bluetooth(),
+                                                  aether_wifi_get_default(), false);
+    app_power_set_timeout(probe.ui->power, saved_timeout, false);
+    if (!radio_ok) ESP_LOGE(TAG, "FAIL combined radio preflight");
+#endif
     const uint32_t internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     app_display_metrics_t start_display, end_display;
     app_display_metrics_get(&start_display);
@@ -2213,6 +2234,9 @@ static void test_task(void *context)
     app_display_metrics_get(&end_display);
     const uint32_t drops = end_display.dropped_regions - start_display.dropped_regions;
     const uint32_t timeouts = end_display.flush_wait_timeouts - start_display.flush_wait_timeouts;
+#if defined(AETHER_RADIO_SELFTEST) && !defined(AETHER_VIDEO_AUTOPROBE)
+    ok = ok && radio_ok;
+#endif
     ok = ok && (ROUNDS < DRAWER_BACK_ROUND ||
                 (probe.drawer_home_clicked && probe.drawer_back_passed == probe.route_count)) &&
         !probe.failed_actions && !drops && !timeouts && !end_display.flush_stalled;

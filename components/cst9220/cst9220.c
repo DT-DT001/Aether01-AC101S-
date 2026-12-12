@@ -49,7 +49,7 @@ static esp_err_t cst9220_enter_report_mode(cst9220_t *ctx)
     return ESP_OK;
 }
 
-static esp_err_t cst9220_reset(const esp_lcd_touch_config_t *config)
+static esp_err_t configure_reset(const esp_lcd_touch_config_t *config)
 {
     if (config->rst_gpio_num == GPIO_NUM_NC) {
         return ESP_OK;
@@ -61,10 +61,15 @@ static esp_err_t cst9220_reset(const esp_lcd_touch_config_t *config)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&io), TAG, "configure reset");
-    gpio_set_level(config->rst_gpio_num, config->levels.reset);
+    return gpio_config(&io);
+}
+
+static esp_err_t cst9220_reset(const esp_lcd_touch_config_t *config)
+{
+    if (config->rst_gpio_num == GPIO_NUM_NC) return ESP_OK;
+    ESP_RETURN_ON_ERROR(gpio_set_level(config->rst_gpio_num, config->levels.reset), TAG, "assert reset");
     vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(config->rst_gpio_num, !config->levels.reset);
+    ESP_RETURN_ON_ERROR(gpio_set_level(config->rst_gpio_num, !config->levels.reset), TAG, "release reset");
     vTaskDelay(pdMS_TO_TICKS(100));
     return ESP_OK;
 }
@@ -239,11 +244,11 @@ static esp_err_t cst9220_del(esp_lcd_touch_handle_t tp)
     return err;
 }
 
-esp_err_t cst9220_new(i2c_master_bus_handle_t bus,
-                      const esp_lcd_touch_config_t *config,
-                      esp_lcd_touch_handle_t *out_touch)
+static esp_err_t create_touch(i2c_master_bus_handle_t bus, const esp_lcd_touch_config_t *config,
+                              esp_lcd_touch_handle_t *out_touch, bool reset_configured)
 {
     ESP_RETURN_ON_FALSE(bus && config && out_touch, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    *out_touch = NULL;
     cst9220_t *ctx = calloc(1, sizeof(*ctx));
     ESP_RETURN_ON_FALSE(ctx, ESP_ERR_NO_MEM, TAG, "no memory");
 
@@ -277,6 +282,8 @@ esp_err_t cst9220_new(i2c_master_bus_handle_t bus,
         };
         ESP_GOTO_ON_ERROR(gpio_config(&irq_cfg), fail, TAG, "configure interrupt");
     }
+    if (!reset_configured)
+        ESP_GOTO_ON_ERROR(configure_reset(config), fail, TAG, "configure touch reset");
     ESP_GOTO_ON_ERROR(cst9220_reset(config), fail, TAG, "reset touch");
 
     ESP_GOTO_ON_ERROR(cst9220_write_command(ctx, 0xD101), fail, TAG, "enter information mode");
@@ -302,4 +309,17 @@ fail:
     i2c_master_bus_rm_device(ctx->i2c_dev);
     free(ctx);
     return ret;
+}
+
+esp_err_t cst9220_new(i2c_master_bus_handle_t bus, const esp_lcd_touch_config_t *config,
+                      esp_lcd_touch_handle_t *out_touch)
+{
+    return create_touch(bus, config, out_touch, false);
+}
+
+esp_err_t cst9220_new_with_reset_output(i2c_master_bus_handle_t bus,
+                                       const esp_lcd_touch_config_t *config,
+                                       esp_lcd_touch_handle_t *out_touch)
+{
+    return create_touch(bus, config, out_touch, true);
 }

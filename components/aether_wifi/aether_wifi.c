@@ -1,4 +1,5 @@
 #include "aether_wifi.h"
+#include "aether_radio_guard.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -8,6 +9,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include <stdatomic.h>
@@ -15,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { CMD_ENABLE,CMD_SCAN,CMD_CONNECT,CMD_DISCONNECT,CMD_FORGET,CMD_EVENT,CMD_IP,CMD_LOST_IP } command_kind_t;
+typedef enum { CMD_ENABLE,CMD_SCAN,CMD_CONNECT,CMD_DISCONNECT,CMD_FORGET,CMD_EVENT,CMD_IP,CMD_LOST_IP,CMD_WAKE } command_kind_t;
 typedef enum {
     PEER_IDLE, PEER_REQUESTED, PEER_ACTIVE, PEER_FAILED, PEER_RELEASE_REQUESTED, PEER_RESTORING,
 } peer_phase_t;
@@ -48,12 +50,12 @@ struct aether_wifi {
     bool owner_started,owner_starting;
     peer_phase_t peer_phase;
     esp_err_t peer_result;
-    bool peer_restore, peer_restore_overridden;
+    bool peer_restore, peer_restore_overridden, peer_restore_queued;
     aether_wifi_status_t status;
     enabled_preference_t preference;
     aether_wifi_ap_t aps[AETHER_WIFI_MAX_APS];
     /* The fields below belong exclusively to the command-owner task. */
-    bool initialized,started,desired,want_connect,switching,save_pending,ignore_disconnect,scan_pending;
+    bool initialized,started,desired,want_connect,switching,save_pending,scan_pending;
     bool peer_saved_session, peer_saved_connect, peer_saved_pending;
     credential_t peer_credentials;
     wifi_config_t peer_config;
@@ -64,7 +66,9 @@ struct aether_wifi {
     bool (*persistence_busy)(void *);
     void *persistence_context;
     wifi_config_t config;
-    int64_t retry_at,connect_deadline,scan_deadline;
+    uint32_t pending_ip;
+    int64_t ip_check_at;
+    int64_t retry_at,connect_deadline,scan_deadline,start_deadline,retry_cancel_deadline;
     int64_t persistence_at;
 };
 static aether_wifi_handle_t default_handle;
@@ -241,6 +245,7 @@ static void configure(aether_wifi_handle_t h,const aether_wifi_ap_t *ap)
 static void begin_connect(aether_wifi_handle_t h)
 {
     if(!h->desired || !h->started || !h->want_connect) return;
+    h->pending_ip=0;
     h->retry_at=0;
     esp_err_t error=esp_wifi_set_config(WIFI_IF_STA,&h->config);
     if(error==ESP_OK) error=esp_wifi_connect();
@@ -255,9 +260,10 @@ static void begin_connect(aether_wifi_handle_t h)
 static esp_err_t stop_driver(aether_wifi_handle_t h)
 {
     atomic_fetch_add(&h->event_epoch,1);
+    h->pending_ip=0;
     h->desired=h->want_connect=h->switching=h->scan_pending=false;
     h->retry_at=h->connect_deadline=h->scan_deadline=0;
-    h->ignore_disconnect=false;
+    h->start_deadline=h->retry_cancel_deadline=0;
     esp_err_t error=ESP_OK;
     if(h->initialized) {
         esp_wifi_scan_stop(); esp_wifi_clear_ap_list(); esp_wifi_disconnect();
@@ -272,7 +278,9 @@ static esp_err_t stop_driver(aether_wifi_handle_t h)
     erase_secret(&h->config,sizeof(h->config)); erase_secret(&h->credentials,sizeof(h->credentials));
     portENTER_CRITICAL(&h->lock);
     h->status.enabled=h->status.connected=h->status.scanning=false;
+    if(h->status.ap_count) { h->status.ap_count=0; ++h->status.scan_generation; }
     h->status.ip[0]=h->status.ssid[0]=0; h->status.retry_count=0; h->status.retry_delay_ms=0;
+    h->status.disconnect_reason=0;
     h->status.state=error==ESP_OK ? AETHER_WIFI_OFF : AETHER_WIFI_ERROR; h->status.last_error=error;
     portEXIT_CRITICAL(&h->lock);
     return error;
@@ -281,6 +289,7 @@ static esp_err_t start_station(aether_wifi_handle_t h)
 {
     if(h->initialized) stop_driver(h);
     if(h->initialized) return ESP_ERR_INVALID_STATE;
+    if(!aether_radio_begin_startup()) return ESP_ERR_TIMEOUT;
     atomic_fetch_add(&h->event_epoch,1);
     wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
     /* Keep the driver's PSRAM-preferred allocator and feature flags, but do
@@ -301,6 +310,7 @@ static esp_err_t start_station(aether_wifi_handle_t h)
     if(error==ESP_OK) error=esp_wifi_start();
     if(error!=ESP_OK) stop_driver(h);
     else h->started=true;
+    aether_radio_end_startup();
     return error;
 }
 static void start_driver_with_session(aether_wifi_handle_t h, bool restore_session)
@@ -308,7 +318,8 @@ static void start_driver_with_session(aether_wifi_handle_t h, bool restore_sessi
     if(h->desired && h->initialized) return;
     esp_err_t error=start_station(h);
     if(error!=ESP_OK) { publish_state(h,AETHER_WIFI_ERROR,error); return; }
-    h->desired=true; publish_state(h,AETHER_WIFI_STARTING,ESP_OK);
+    h->desired=true; h->start_deadline=esp_timer_get_time()+5000000;
+    publish_state(h,AETHER_WIFI_STARTING,ESP_OK);
     if(restore_session) {
         h->want_connect=h->peer_saved_connect && !h->forget_requested;
         h->save_pending=h->want_connect && h->peer_saved_pending;
@@ -339,7 +350,9 @@ static void peer_radio_tick(aether_wifi_handle_t h)
     peer_phase_t phase=peer_phase(h);
     if(phase==PEER_REQUESTED) {
         portENTER_CRITICAL(&h->lock);
-        if(!h->peer_restore_overridden) h->peer_restore=h->desired;
+        /* An in-flight start/stop may have completed since acquire(). Use
+         * its final state only if no newer station intent was consumed. */
+        if(!h->peer_restore_overridden && !h->peer_restore_queued) h->peer_restore=h->desired;
         portEXIT_CRITICAL(&h->lock);
         h->peer_saved_session=h->desired && h->started;
         h->peer_saved_connect=h->want_connect;
@@ -377,6 +390,7 @@ static void peer_radio_tick(aether_wifi_handle_t h)
         if(restore==h->peer_restore) {
             h->peer_restore=false;
             h->peer_restore_overridden=false;
+            h->peer_restore_queued=false;
             h->peer_phase=PEER_IDLE;
         }
         bool restored=h->peer_phase==PEER_IDLE;
@@ -390,10 +404,14 @@ static void peer_radio_tick(aether_wifi_handle_t h)
 }
 static void retry(aether_wifi_handle_t h,uint16_t reason)
 {
+    h->pending_ip=0;
     h->connect_deadline=0;
     portENTER_CRITICAL(&h->lock);
     h->status.connected=false; h->status.ip[0]=0; h->status.disconnect_reason=reason;
-    if(!h->desired || !h->want_connect) h->status.state=h->desired ? AETHER_WIFI_IDLE : AETHER_WIFI_OFF;
+    if(!h->desired || !h->want_connect) {
+        h->status.state=h->desired ? AETHER_WIFI_IDLE : AETHER_WIFI_OFF;
+        h->status.last_error=ESP_OK; h->status.disconnect_reason=0;
+    }
     else if(h->status.retry_count<5) {
         uint32_t delay_ms=1000U<<h->status.retry_count++;
         h->retry_at=esp_timer_get_time()+(int64_t)delay_ms*1000;
@@ -451,30 +469,97 @@ static void begin_scan(aether_wifi_handle_t h)
 }
 static void cancel_connection(aether_wifi_handle_t h)
 {
+    h->pending_ip=0;
     /* A second queued selection may replace the desired AP, but must not
      * overlap another SDK cancel/connect or extend its existing deadline. */
     if(h->switching) return;
-    h->retry_at=0; h->switching=true; h->connect_deadline=esp_timer_get_time()+2000000;
-    esp_err_t error=esp_wifi_disconnect();
-    if(error==ESP_OK) { publish_state(h,AETHER_WIFI_DISCONNECTING,ESP_OK); return; }
-    h->switching=false; h->connect_deadline=0;
-    if(error==ESP_ERR_WIFI_NOT_CONNECT) {
-        if(h->scan_pending) begin_scan(h);
-        else if(h->want_connect) begin_connect(h); else publish_state(h,AETHER_WIFI_IDLE,ESP_OK);
-    } else {
-        /* Rejected cancellation does not establish ownership of a new link. */
-        stop_driver(h); publish_state(h,AETHER_WIFI_ERROR,error);
+    if(h->retry_cancel_deadline) {
+        /* Join the cancellation already submitted for LOST_IP/timeout.
+         * AP selection, scan and manual disconnect share the same deadline. */
+        h->switching=true;
+        h->connect_deadline=h->retry_cancel_deadline;
+        h->retry_cancel_deadline=h->retry_at=0;
+        publish_state(h,AETHER_WIFI_DISCONNECTING,ESP_OK);
+        return;
     }
+    /* Idle and retry backoff own no SDK association. A redundant disconnect
+     * can return success without posting another DISCONNECTED event. */
+    h->retry_at=0;
+    portENTER_CRITICAL(&h->lock);
+    const bool connected=h->status.connected;
+    h->status.connected=false;
+    h->status.ip[0]=0;
+    portEXIT_CRITICAL(&h->lock);
+    if(connected || h->connect_deadline) {
+        h->switching=true; h->connect_deadline=esp_timer_get_time()+2000000;
+        const esp_err_t error=esp_wifi_disconnect();
+        if(error==ESP_OK) { publish_state(h,AETHER_WIFI_DISCONNECTING,ESP_OK); return; }
+        h->switching=false; h->connect_deadline=0;
+        if(error!=ESP_ERR_WIFI_NOT_CONNECT) {
+            /* Rejected cancellation does not establish ownership of a new link. */
+            stop_driver(h); publish_state(h,AETHER_WIFI_ERROR,error);
+            return;
+        }
+    }
+    if(h->scan_pending) begin_scan(h);
+    else if(h->want_connect) begin_connect(h);
+    else publish_state(h,AETHER_WIFI_IDLE,ESP_OK);
+}
+static void cancel_for_retry(aether_wifi_handle_t h)
+{
+    cancel_scan(h);
+    const esp_err_t error=esp_wifi_disconnect();
+    if(error==ESP_OK) h->retry_cancel_deadline=esp_timer_get_time()+2000000;
+    else if(error!=ESP_ERR_WIFI_NOT_CONNECT) {
+        stop_driver(h);
+        publish_state(h,AETHER_WIFI_ERROR,error);
+        return;
+    }
+    retry(h,0);
+}
+/* DHCP need only announce a lease once. If the SDK cannot supply the AP
+ * record yet, recheck that same lease from the owner task, within the
+ * original association deadline. Never save credentials on a stale event. */
+static void verify_ip(aether_wifi_handle_t h,uint32_t address)
+{
+    h->pending_ip=0;
+    if(!address || !h->want_connect || h->switching || h->retry_cancel_deadline || h->retry_at) return;
+    wifi_ap_record_t ap={0};
+    esp_netif_ip_info_t ip={0};
+    if(esp_wifi_sta_get_ap_info(&ap)!=ESP_OK || esp_netif_get_ip_info(h->netif,&ip)!=ESP_OK ||
+       !ip.ip.addr) {
+        if(h->connect_deadline) {
+            h->pending_ip=address;
+            h->ip_check_at=esp_timer_get_time()+250000;
+        }
+        return;
+    }
+    if(ip.ip.addr!=address ||
+       strncmp((const char *)ap.ssid,(const char *)h->config.sta.ssid,sizeof(h->config.sta.ssid)) ||
+       (h->config.sta.bssid_set && memcmp(ap.bssid,h->config.sta.bssid,6))) return;
+    h->retry_at=h->connect_deadline=0;
+    portENTER_CRITICAL(&h->lock);
+    h->status.connected=true; h->status.state=AETHER_WIFI_CONNECTED; h->status.last_error=ESP_OK;
+    h->status.retry_count=0; h->status.retry_delay_ms=0; h->status.disconnect_reason=0;
+    snprintf(h->status.ip,sizeof(h->status.ip),IPSTR,IP2STR(&ip.ip)); h->status.rssi=ap.rssi;
+    portEXIT_CRITICAL(&h->lock);
+    if(h->save_pending) defer_credentials(h,false);
 }
 static void process(aether_wifi_handle_t h,const command_t *c)
 {
+    if(c->kind==CMD_WAKE) return;
     peer_phase_t phase=peer_phase(h);
     bool event=c->kind==CMD_EVENT || c->kind==CMD_IP || c->kind==CMD_LOST_IP;
     if(phase!=PEER_IDLE && !(phase==PEER_RESTORING && event)) {
         /* A station command can already be queued when the lease is requested. */
         if(c->kind==CMD_ENABLE) {
             portENTER_CRITICAL(&h->lock);
-            if(!h->peer_restore_overridden) h->peer_restore=c->data.enabled;
+            /* Process all pre-lease commands in FIFO order. A direct toggle
+             * made during the lease takes precedence over the entire queue. */
+            if(!h->peer_restore_overridden) {
+                h->peer_restore=c->data.enabled;
+                h->peer_restore_queued=true;
+            }
             portEXIT_CRITICAL(&h->lock);
         } else if(c->kind==CMD_FORGET) {
             defer_credentials(h,true);
@@ -503,22 +588,14 @@ static void process(aether_wifi_handle_t h,const command_t *c)
     if(c->kind==CMD_SCAN) {
         aether_wifi_status_t s; aether_wifi_get_status(h,&s);
         if(s.scanning || h->scan_pending) return; /* Coalesce one explicit scan. */
-        if(h->switching || (!s.connected && (h->want_connect || h->connect_deadline || h->retry_at ||
+        if(h->switching || h->retry_cancel_deadline || (!s.connected && (h->want_connect || h->connect_deadline || h->retry_at ||
                                            s.state==AETHER_WIFI_CONNECTING))) {
             /* Scanning has priority over an offline automatic association.
              * Keep remembered credentials, but suppress retry/late DHCP until
              * the user explicitly connects or starts a new radio session. */
             h->scan_pending=true; h->want_connect=h->save_pending=false; h->retry_at=0;
             portENTER_CRITICAL(&h->lock); h->status.retry_count=0; h->status.retry_delay_ms=0; portEXIT_CRITICAL(&h->lock);
-            const bool canceled_link_pending=h->ignore_disconnect;
-            h->ignore_disconnect=false;
-            if(canceled_link_pending && !h->switching) {
-                /* A timeout/LOST_IP cancellation is already in flight. Join
-                 * its completion rather than issuing a second disconnect. */
-                h->switching=true;
-                h->connect_deadline=esp_timer_get_time()+2000000;
-                publish_state(h,AETHER_WIFI_DISCONNECTING,ESP_OK);
-            } else cancel_connection(h);
+            cancel_connection(h);
         } else begin_scan(h);
     } else if(c->kind==CMD_CONNECT) {
         aether_wifi_status_t s; aether_wifi_get_status(h,&s);
@@ -528,7 +605,7 @@ static void process(aether_wifi_handle_t h,const command_t *c)
         copy_text(h->credentials.password,c->data.connect.password,sizeof(h->credentials.password));
         configure(h,&c->data.connect.ap); h->want_connect=true; h->save_pending=c->data.connect.save; h->retry_at=0;
         portENTER_CRITICAL(&h->lock); h->status.retry_count=0; h->status.scanning=false; h->status.disconnect_reason=0; portEXIT_CRITICAL(&h->lock);
-        if(s.connected || h->connect_deadline || h->switching) cancel_connection(h);
+        if(s.connected || h->connect_deadline || h->switching || h->retry_cancel_deadline) cancel_connection(h);
         else begin_connect(h);
     } else if(c->kind==CMD_DISCONNECT) {
         h->want_connect=h->save_pending=false; h->retry_at=0;
@@ -537,12 +614,13 @@ static void process(aether_wifi_handle_t h,const command_t *c)
     } else if(c->kind==CMD_EVENT) {
         if(c->data.event.id==WIFI_EVENT_STA_START) {
             aether_wifi_status_t s; aether_wifi_get_status(h,&s);
-            if(s.state!=AETHER_WIFI_STARTING) return;
+            h->start_deadline=0;
             esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+            if(s.state!=AETHER_WIFI_STARTING) return;
             if(h->want_connect) begin_connect(h); else publish_state(h,AETHER_WIFI_IDLE,ESP_OK);
         } else if(c->data.event.id==WIFI_EVENT_SCAN_DONE) finish_scan(h,c->data.event.scan_status);
         else if(c->data.event.id==WIFI_EVENT_STA_DISCONNECTED) {
-            if(h->ignore_disconnect) { cancel_scan(h); h->ignore_disconnect=false; return; }
+            if(h->retry_cancel_deadline) { h->retry_cancel_deadline=0; return; }
             else if(h->switching) { h->switching=false; h->connect_deadline=0;
                 if(h->scan_pending) begin_scan(h);
                 else if(h->want_connect) begin_connect(h); else retry(h,c->data.event.reason); }
@@ -555,22 +633,30 @@ static void process(aether_wifi_handle_t h,const command_t *c)
             }
         }
     } else if(c->kind==CMD_IP) {
-        if(!h->want_connect || h->switching) return;
-        wifi_ap_record_t ap={0}; esp_err_t info_error=esp_wifi_sta_get_ap_info(&ap);
-        if(info_error!=ESP_OK || !c->data.ip ||
-           memcmp(ap.ssid,h->config.sta.ssid,sizeof(h->config.sta.ssid)) ||
-           (h->config.sta.bssid_set && memcmp(ap.bssid,h->config.sta.bssid,6))) return;
-        h->retry_at=h->connect_deadline=0;
-        esp_ip4_addr_t address={.addr=c->data.ip};
-        portENTER_CRITICAL(&h->lock); h->status.connected=true; h->status.state=AETHER_WIFI_CONNECTED; h->status.last_error=ESP_OK;
-        h->status.retry_count=0; h->status.retry_delay_ms=0; h->status.disconnect_reason=0;
-        snprintf(h->status.ip,sizeof(h->status.ip),IPSTR,IP2STR(&address)); if(info_error==ESP_OK) h->status.rssi=ap.rssi;
-        portEXIT_CRITICAL(&h->lock); if(h->save_pending) defer_credentials(h,false);
+        verify_ip(h,c->data.ip);
     } else if(c->kind==CMD_LOST_IP) {
+        h->pending_ip=0;
         aether_wifi_status_t s; aether_wifi_get_status(h,&s);
         if(h->switching || !h->want_connect || !s.connected) return;
-        h->ignore_disconnect=esp_wifi_disconnect()==ESP_OK; retry(h,0);
+        cancel_for_retry(h);
     }
+}
+static void wake_owner(aether_wifi_handle_t h)
+{
+    /* A full queue already guarantees the owner will wake. */
+    const command_t wake={.kind=CMD_WAKE};
+    (void)xQueueSend(h->queue,&wake,0);
+}
+static TickType_t owner_wait(aether_wifi_handle_t h)
+{
+    portENTER_CRITICAL(&h->lock);
+    const bool timed=h->preference.pending || h->peer_phase==PEER_RELEASE_REQUESTED ||
+                     h->peer_phase==PEER_RESTORING;
+    portEXIT_CRITICAL(&h->lock);
+    if(timed || h->persistence_kind || h->scan_deadline || h->start_deadline ||
+       h->retry_at || h->connect_deadline || h->retry_cancel_deadline)
+        return pdMS_TO_TICKS(100);
+    return portMAX_DELAY;
 }
 static void worker(void *context)
 {
@@ -578,7 +664,7 @@ static void worker(void *context)
     while(!atomic_load(&h->shutdown)) {
         peer_radio_tick(h);
         command_t c={0};
-        if(xQueueReceive(h->queue,&c,pdMS_TO_TICKS(100))==pdTRUE) process(h,&c);
+        if(xQueueReceive(h->queue,&c,owner_wait(h))==pdTRUE) process(h,&c);
         erase_secret(&c,sizeof(c));
         if(peer_phase(h)!=PEER_IDLE) {
             /* Late AP events do not own this station while the lease is active. */
@@ -587,14 +673,20 @@ static void worker(void *context)
         }
         if(atomic_exchange(&h->event_overflow,false)) { stop_driver(h); publish_state(h,AETHER_WIFI_ERROR,ESP_ERR_NO_MEM); }
         int64_t now=esp_timer_get_time();
+        if((h->start_deadline && now>=h->start_deadline) ||
+           (h->retry_cancel_deadline && now>=h->retry_cancel_deadline)) {
+            stop_driver(h);
+            publish_state(h,AETHER_WIFI_ERROR,ESP_ERR_TIMEOUT);
+        }
         if(h->scan_deadline && now>=h->scan_deadline) { esp_wifi_scan_stop(); esp_wifi_clear_ap_list(); h->scan_deadline=0;
             portENTER_CRITICAL(&h->lock); h->status.scanning=false; h->status.state=h->status.connected ? AETHER_WIFI_CONNECTED : AETHER_WIFI_IDLE; h->status.last_error=ESP_ERR_TIMEOUT; portEXIT_CRITICAL(&h->lock); }
         if(h->connect_deadline && now>=h->connect_deadline) {
             h->connect_deadline=0;
             if(h->switching) { stop_driver(h); publish_state(h,AETHER_WIFI_ERROR,ESP_ERR_TIMEOUT); }
-            else { h->ignore_disconnect=esp_wifi_disconnect()==ESP_OK; retry(h,0); }
+            else cancel_for_retry(h);
         }
-        if(h->retry_at && now>=h->retry_at) begin_connect(h);
+        if(h->pending_ip && now>=h->ip_check_at) verify_ip(h,h->pending_ip);
+        if(h->retry_at && now>=h->retry_at && !h->retry_cancel_deadline) begin_connect(h);
         persist_enabled_preference(h,now);
         persist_credentials(h,now);
     }
@@ -614,7 +706,12 @@ esp_err_t aether_wifi_new(aether_wifi_handle_t *out)
     esp_err_t error=esp_netif_init(); if(error!=ESP_OK && error!=ESP_ERR_INVALID_STATE) goto fail;
     error=esp_event_loop_create_default(); if(error!=ESP_OK && error!=ESP_ERR_INVALID_STATE) goto fail;
     h->netif=esp_netif_create_default_wifi_sta(); if(!h->netif) { error=ESP_ERR_NO_MEM; goto fail; }
-    h->queue=xQueueCreate(32,sizeof(command_t)); if(!h->queue) { error=ESP_ERR_NO_MEM; goto fail; }
+    /* Only task-context producers use this queue. Keep its 32 full-size
+     * commands out of the internal heap shared by Wi-Fi and BT DMA. The
+     * owner stack stays internal for NVS writes and radio startup. */
+    h->queue=xQueueCreateWithCaps(32,sizeof(command_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!h->queue) h->queue=xQueueCreateWithCaps(32,sizeof(command_t),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+    if(!h->queue) { error=ESP_ERR_NO_MEM; goto fail; }
     error=esp_event_handler_instance_register(WIFI_EVENT,ESP_EVENT_ANY_ID,event,h,&h->wifi_handler); if(error!=ESP_OK) goto fail; h->wifi_registered=true;
     error=esp_event_handler_instance_register(IP_EVENT,ESP_EVENT_ANY_ID,event,h,&h->ip_handler); if(error!=ESP_OK) goto fail; h->ip_registered=true;
     /* Remembered-network availability is readable while the radio and its
@@ -625,7 +722,7 @@ esp_err_t aether_wifi_new(aether_wifi_handle_t *out)
 fail:
     if(h->ip_registered) esp_event_handler_instance_unregister(IP_EVENT,ESP_EVENT_ANY_ID,h->ip_handler);
     if(h->wifi_registered) esp_event_handler_instance_unregister(WIFI_EVENT,ESP_EVENT_ANY_ID,h->wifi_handler);
-    if(h->queue) vQueueDelete(h->queue);
+    if(h->queue) vQueueDeleteWithCaps(h->queue);
     if(h->netif) esp_netif_destroy_default_wifi(h->netif);
     free(h); return error;
 }
@@ -724,6 +821,7 @@ esp_err_t aether_wifi_set_enabled_preference(aether_wifi_handle_t h,bool enabled
     }
     h->preference.submitting=false;
     portEXIT_CRITICAL(&h->lock);
+    if(error==ESP_OK && save) wake_owner(h);
     return error;
 }
 
@@ -757,9 +855,11 @@ esp_err_t aether_wifi_peer_acquire(aether_wifi_handle_t h, uint32_t timeout_ms)
         return ESP_ERR_INVALID_STATE;
     }
     h->peer_restore=h->status.enabled;
+    h->peer_restore_queued=h->peer_restore_overridden=false;
     h->peer_result=ESP_OK;
     h->peer_phase=PEER_REQUESTED;
     portEXIT_CRITICAL(&h->lock);
+    wake_owner(h);
     int64_t deadline=esp_timer_get_time()+(int64_t)timeout_ms*1000;
     do {
         portENTER_CRITICAL(&h->lock);
@@ -787,6 +887,7 @@ esp_err_t aether_wifi_peer_release(aether_wifi_handle_t h, uint32_t timeout_ms)
         h->peer_phase=PEER_RELEASE_REQUESTED;
     }
     portEXIT_CRITICAL(&h->lock);
+    wake_owner(h);
     if(!timeout_ms) return ESP_OK;
     int64_t deadline=esp_timer_get_time()+(int64_t)timeout_ms*1000;
     for(;;) {
@@ -829,12 +930,13 @@ esp_err_t aether_wifi_del(aether_wifi_handle_t h,uint32_t timeout_ms)
     if(!pending && !starting) atomic_store(&h->shutdown,true);
     portEXIT_CRITICAL(&h->lock);
     if(pending || starting) return ESP_ERR_INVALID_STATE;
+    if(started && !atomic_load(&h->done)) wake_owner(h);
     int64_t deadline=esp_timer_get_time()+(int64_t)timeout_ms*1000;
     while(started && !atomic_load(&h->done)) { if(esp_timer_get_time()>=deadline) return ESP_ERR_TIMEOUT; vTaskDelay(1); }
     if(h->initialized) { stop_driver(h); if(h->initialized) return ESP_ERR_INVALID_STATE; }
     esp_event_handler_instance_unregister(IP_EVENT,ESP_EVENT_ANY_ID,h->ip_handler);
     esp_event_handler_instance_unregister(WIFI_EVENT,ESP_EVENT_ANY_ID,h->wifi_handler);
-    esp_netif_destroy_default_wifi(h->netif); vQueueDelete(h->queue);
+    esp_netif_destroy_default_wifi(h->netif); vQueueDeleteWithCaps(h->queue);
     if(default_handle==h) default_handle=NULL;
     erase_secret(&h->pending_credentials,sizeof(h->pending_credentials));
     free(h); return ESP_OK;

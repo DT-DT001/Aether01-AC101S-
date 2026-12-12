@@ -29,6 +29,7 @@
 #define TG29_REG_IRQ_ENABLE_1    0x41
 #define TG29_REG_IRQ_STATUS_1    0x49
 #define TG29_KEY_EVENT_MASK      0x0F
+#define TG29_CC_EVENT_MASK       0x60
 #define TG29_REG_POWER_STATUS    0x00
 #define TG29_REG_CHARGE_STATUS   0x01
 #define TG29_REG_GAUGE_CONTROL   0x0B
@@ -38,6 +39,8 @@
 #define TG29_REG_VBAT_HIGH       0xC4
 #define TG29_REG_VBAT_LOW        0xC5
 #define TG29_REG_SOFTWARE_POWER  0x27
+#define TG29_REG_OFF_DISCHARGE   0x10
+#define TG29_OFF_DISCHARGE_BIT   (1U << 2)
 #define TG29_REG_RBFET_CONTROL   0x13
 #define TG29_REG_MODULE_ENABLE_2 0x19
 #define TG29_REG_BOOST_CONFIG    0x1E
@@ -458,6 +461,21 @@ esp_err_t tg29_get_power_state(tg29_handle_t handle, tg29_power_state_t *state)
     }
     const esp_err_t err = get_power_state_locked(handle, state);
     xSemaphoreGiveRecursive(handle->mutex);
+    return err;
+}
+
+esp_err_t tg29_get_off_discharge_enabled(tg29_handle_t handle, bool *enabled)
+{
+    if (!enabled) return ESP_ERR_INVALID_ARG;
+    *enabled = false;
+    if (!handle) return ESP_ERR_INVALID_ARG;
+    if (xSemaphoreTakeRecursive(handle->mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    uint8_t value = 0;
+    const esp_err_t err = tg29_read_reg(handle, TG29_REG_OFF_DISCHARGE, &value);
+    xSemaphoreGiveRecursive(handle->mutex);
+    if (err == ESP_OK) *enabled = (value & TG29_OFF_DISCHARGE_BIT) != 0;
     return err;
 }
 
@@ -958,7 +976,7 @@ esp_err_t tg29_get_cc_events(tg29_handle_t h, uint8_t *events)
     uint8_t pending = 0;
     esp_err_t err = tg29_read_reg(h, 0x4C, &pending);
     if (err == ESP_OK) {
-        *events = pending & 0x60U;
+        *events = pending & TG29_CC_EVENT_MASK;
         if (*events) err = tg29_write_reg(h, 0x4C, *events);
     }
     xSemaphoreGiveRecursive(h->mutex);

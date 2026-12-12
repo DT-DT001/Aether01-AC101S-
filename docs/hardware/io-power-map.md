@@ -79,7 +79,7 @@ The AC101S schematic shows TG29 VRTC on sheet 1 and its `VCC_RTC` connection to 
 
 ## Shutdown and RTC interrupt routing
 
-While the system runs, PCF85063 and TG29 interrupt signals use separate MCU inputs, GPIO4 and GPIO5. When DCDC2 turns off, the board routes the RTC interrupt to TG29 IRQ. This provides a hardware path for cold boot if TG29 is configured to power on from IRQ. Programming, handling and clearing a PCF85063 alarm for cold boot remain open firmware acceptance items. [Device acceptance](../development/acceptance.zh_CN.md)
+The schematic routes the PCF85063 and TG29 interrupt pins to GPIO4 and GPIO5 respectively, and RTC_INT to TG29 IRQ through D4 and Q1. Firmware uses the PCF85063 for date and time only and leaves minute interrupts disabled. Clock alarms run while the system is on. They cannot sound or start the device after shutdown.
 
 Software shutdown verifies IMU power-down and pressure-sensor standby by register readback and disables USB output. It then attempts to drive PA_CTRL low, park touch, and put the display to sleep before asserting reset and disabling AVDD_EN. The display VBAT and amplifier PVDD are both tied to VSYS, which USB can continue supplying. TG29 REG27[0] shuts down the main rails and retains the RTC LDO, so the RTC and both sensors remain powered. A peripheral preparation error can still permit TG29 shutdown. If the TG29 command fails, firmware restores the display and touch.
 
@@ -101,10 +101,14 @@ The system bus uses the ESP32-S31 dedicated LP I2C controller. The BSP selects `
 |---|---|---:|
 | SYS_LPI2C (GPIO0/1) | TG29 | `0x34` |
 | SYS_LPI2C (GPIO0/1) | QMI8658A | `0x6B` |
-| SYS_LPI2C (GPIO0/1) | DPS368 | `0x77` |
+| SYS_LPI2C (GPIO0/1) | DPS368 / ZTS8031 | `0x77`, fallback `0x76` |
 | SYS_LPI2C (GPIO0/1) | PCF85063 | `0x51` |
 | AUDIO_I2C (GPIO43/44) | AC101S | `0x33` (DEVID grounded, schematic write byte `0x66`) |
 | TP_I2C (SDA GPIO19 / SCL GPIO18) | CST9220 | `0x5A` |
 
 Confirm USB_SEL polarity, AMOLED orientation and color order, and whether touch/audio domains should remain continuously enabled.
+
+### AC101S pressure sensor variants
+
+The driver reads register `0x0D` before any configuration. A failed read or unknown ID at `0x77` triggers an ID probe at `0x76`. A supported device at `0x77` takes priority. On these boards `0x10` selects DPS368 with 18 trim bytes and `0x11` selects ZTS8031 with 22 trim bytes, including separate signed 16-bit c31 and c40. Devices with unknown IDs receive no configuration writes. Other vendors can reuse the same IDs. Pressure and temperature use 4 Hz at 8× oversampling, with standby controlled by subscriptions. QMI8658A and B use the same sampling protocol and report indistinguishable IDs on these boards. Recalibrate the stationary bias after replacement. The 32 MiB and 64 MiB flash layouts still require their respective builds.
 

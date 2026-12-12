@@ -12,7 +12,9 @@ home=source[source.index('static bool navigate('):source.index('bool app_ui_go_b
 user_key=source[source.index('void app_ui_set_user_key_exit('):source.index('lv_obj_t *app_ui_new_screen(')]
 service=source[source.index('static void service_timer('):source.index('    bool measuring_media = false;')]
 service=service.replace('static void service_timer(','void test_service_timer(',1)+'}\n'
-core=out/'io_core.c';core.write_text('#include "app_ui_internal.h"\n'+request+home+user_key+service,encoding='utf-8')
+period=source[source.index('static uint32_t service_period_ms('):source.index('void app_ui_clear_timer(')]
+period=period.replace('static uint32_t service_period_ms(', 'uint32_t test_service_period_ms(', 1)
+core=out/'io_core.c';core.write_text('#include "app_ui_internal.h"\n'+request+home+user_key+service+period,encoding='utf-8')
 binary=out/('queue_test.exe' if os.name == 'nt' else 'queue_test')
 compiler=os.environ.get('CC','cc')
 sanitizer=['-static','-fsanitize=undefined'] if os.name == 'nt' else ['-fsanitize=address,undefined']

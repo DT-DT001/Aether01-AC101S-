@@ -54,16 +54,16 @@ https://github.com/user-attachments/assets/527b8997-69ee-4e62-8166-4ab035253243
 
 | 模块 | 配置 |
 | --- | --- |
-| 主控与存储 | ESP32-S31、64 MiB Flash、32 MiB PSRAM、TF 卡 |
+| 主控与存储 | ESP32-S31、32 或 64 MiB Flash、32 MiB PSRAM、TF 卡 |
 | 显示与触摸 | 480 × 480 AMOLED、CO5300AF、CST9220 |
 | 音频 | AC101S、板载麦克风与扬声器、48 kHz / 16 位 I²S |
-| 电源与传感器 | TG29-ESP、QMI8658A、DPS368、PCF85063，按实板装配使用 |
+| 电源与传感器 | TG29-ESP、QMI8658A/B、DPS368 或 ZTS8031、PCF85063 |
 
 - 音乐播放器支持同名 LRC 歌词、播放进度记忆、拖动预览、五段实时 EQ、原声对比和音乐增益。录音机显示实时波形，将 WAV 保存到 TF 卡并提供独立的录音列表。视频播放器支持受限格式的全屏播放。[视频格式说明](docs/development/video-formats.zh_CN.md)
 - TXT 阅读器支持中文分页、四种翻页手势、编码选择和书签。音乐曲库和文件列表支持连续滑动。NES 模拟器支持 USB 键盘、通用 HID 手柄、键位设置和电池 SRAM 存档。
 - USB 支持 TF 卡虚拟 U 盘、USB OTG、标准 HID 以及相应的 USB 存储和音频设备。TF 卡支持 FAT32 和 exFAT。
 - 无线功能包括 Wi-Fi、蓝牙音频与键鼠、空中飞鼠及电脑快捷键、可改名的 OBS 场景和 ESP-NOW 按键对讲。
-- 按电源键或超时息屏时，前台应用暂停，正在播放的音乐继续。再次按电源键恢复原页面。
+- 自动息屏前 5 秒才调暗屏幕，触摸后恢复原亮度并重新计时。选择「永不」可关闭自动调暗和息屏。按电源键或超时息屏时，前台应用暂停，正在播放的音乐继续。再次按电源键恢复原页面。
 - 桌面显示时钟、天气和设备状态，上滑打开应用列表。从应用返回列表时会恢复滚动位置，列表左上角的 Home 或长按实体用户键 2 秒可回桌面。
 - 时钟包含闹钟、可记录分段的秒表和带提示音的倒计时。计算器可切换标准、科学和进制模式，支持外接键盘。日历、记事本和天气也可从应用列表打开。
 - 姿态与双轴水平仪共享归零基准。传感器工具还提供气压和短程位移估算。空中飞鼠可在配置页进行静置校准和灵敏度调节，两项设置均保存至 NVS。
@@ -76,9 +76,9 @@ https://github.com/user-attachments/assets/527b8997-69ee-4e62-8166-4ab035253243
 
 ## 构建
 
-已安装旧版的 AC101S 设备可按[固件升级说明](docs/development/ac101s-firmware-upgrade.md)保留设置，并在启用 Flash 壁纸前检查分区布局。
+**先核对 Flash 容量。** 32 MB 和 64 MB 板的 PSRAM 都是 32 MiB，请按 Flash 选择对应的 `32M` 或 `64M` 固件。已有设备请先备份，按[固件升级说明](docs/development/ac101s-firmware-upgrade.md)核对分区。完整镜像会覆盖设备上的数据。
 
-激活支持 `esp32s31` 目标的 ESP-IDF 6.1 环境后，在本仓库目录运行以下命令。组件管理器按 `dependencies.lock` 恢复依赖。
+激活支持 `esp32s31` 目标的 ESP-IDF 6.1 环境后，在本仓库目录运行以下命令构建 **64 MB 版**。32 MB 版请使用[独立构建配置](docs/development/ac101s-firmware-upgrade.md#32-mib-flash-装配版)。组件管理器按 `dependencies.lock` 恢复依赖。
 
 ```sh
 idf.py --preview set-target esp32s31

@@ -116,7 +116,7 @@ static void deliver(app_ui_t *ui,esp_err_t error)
     complete(ui, &r);
     free(items);
 }
-#define OPEN(kind,number) void app_open_##kind##_path(app_ui_t *u,const char *p){(void)u;route=number;strlcpy(opened,p,sizeof(opened));}
+#define OPEN(kind,number) void app_open_##kind##_path(app_ui_t *u,const char *p){route=number;strlcpy(opened,p,sizeof(opened));if(simulate_playback_page)(void)app_ui_begin_page(u,#kind);}
 OPEN(video,3) OPEN(nes,4)
 void app_open_reader_path(app_ui_t *ui, const char *path)
 {
@@ -342,6 +342,37 @@ static void test_image_browser_return(app_ui_t *ui)
     advance(80);
     assert(find(ui->screen, "sunset.PNG"));
     puts("PASS Files opens PNG and returns to the source folder");
+}
+
+static void test_fullscreen_browser_return(app_ui_t *ui)
+{
+    simulate_playback_page = true;
+    app_io_entry_t media[18] = {0};
+    for (unsigned i = 0; i < 18; ++i)
+        snprintf(media[i].path, sizeof(media[i].path), "/usb/Media/Sub/%u.%s", i, i & 1 ? "m4V" : "NES");
+    app_io_result_t listing = {.operation = APP_IO_CATALOG, .entries = media, .count = 18, .total_count = 18};
+    app_open_files_path(ui, "/usb/Media/Sub");
+    complete(ui, &listing);
+    advance(80);
+    for (unsigned i = 16; i < 18; ++i) {
+        lv_obj_t *list = lv_obj_get_parent(lv_obj_get_parent(find(ui->screen, i == 16 ? "0.NES" : "17.m4V")));
+        lv_obj_scroll_to_y(list, INT32_MAX, LV_ANIM_OFF);
+        advance(80);
+        const int32_t scroll = lv_obj_get_scroll_y(list);
+        assert(scroll > 0);
+        tap_text(ui->screen, i == 16 ? "16.NES" : "17.m4V");
+        assert(route == (i == 16 ? 4U : 3U) && !strcmp(opened, media[i].path) && ui->page_back);
+        tap_text(ui->screen, LV_SYMBOL_LEFT);
+        assert(ui->io_complete && !strcmp(request.path, "/usb/Media/Sub"));
+        complete(ui, &listing);
+        advance(80);
+        lv_obj_t *last = find(ui->screen, "17.m4V");
+        assert(last && lv_obj_is_visible(last) && lv_obj_get_scroll_y(lv_obj_get_parent(lv_obj_get_parent(last))) == scroll);
+    }
+    tap_text(ui->screen, LV_SYMBOL_LEFT);
+    assert(ui->io_complete && !strcmp(request.path, "/usb/Media"));
+    complete(ui, &listing);
+    puts("PASS Files restores USB folder, scroll and parent route after NES and video");
 }
 
 static void snapshot(lv_display_t *d,const char *dir,const char *name){lv_refr_now(d);char p[1024];snprintf(p,sizeof(p),"%s/%s.ppm",dir,name);FILE *f=fopen(p,"wb");assert(f);fprintf(f,"P6\n480 480\n255\n");for(unsigned i=0;i<480*480;++i){uint16_t v=framebuffer[i];uint8_t rgb[]={(v>>11)*255/31,((v>>5)&63)*255/63,(v&31)*255/31};assert(fwrite(rgb,1,3,f)==3);}fclose(f);}
@@ -655,6 +686,7 @@ int main(int argc,char **argv)
         test_nested_recording_back(&ui);
         test_txt_browser_return(&ui);
         test_image_browser_return(&ui);
+        test_fullscreen_browser_return(&ui);
         test_file_operations(&ui, d, argv[1]);
         capture_phone_files(&ui, d, argv[1]);
     }

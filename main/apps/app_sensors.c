@@ -14,6 +14,7 @@ typedef struct {
     float pressure_min;
     float pressure_max;
     lv_obj_t *pressure, *temperature, *altitude, *relative, *minimum, *maximum, *reference, *notice;
+    lv_obj_t *barometer_profile;
     char message[80];
 } sensor_page_t;
 
@@ -89,10 +90,14 @@ static void update_barometer(lv_timer_t *timer)
         app_ui_label_text(page->temperature, "--");
         app_ui_label_text(page->altitude, "--");
         app_ui_label_text(page->relative, "--");
-        app_ui_label_text(page->notice, telemetry.barometer_error == ESP_OK ? "采样异常" : "等待气压采样");
+        app_ui_label_text(page->barometer_profile, "");
+        app_ui_label_text(page->notice, telemetry.barometer_error == ESP_ERR_NOT_FOUND ? "气压传感器不可用" :
+            telemetry.barometer_error == ESP_OK ? "采样异常" : "等待气压采样");
         return;
     }
     const dps368_sample_t *sample = &telemetry.barometer;
+    app_ui_label_fmt(page->barometer_profile, "%s 0x%02X",
+                     sample->extended_compensation ? "ZTS8031" : "DPS368", sample->product_id);
     if (sample->pressure_pa < page->pressure_min) page->pressure_min = sample->pressure_pa;
     if (sample->pressure_pa > page->pressure_max) page->pressure_max = sample->pressure_pa;
     const float altitude = app_pressure_altitude(sample->pressure_pa, tools.reference_pressure_pa);
@@ -124,6 +129,7 @@ void app_open_barometer(app_ui_t *ui)
     const lv_font_t *small = app_ui_chinese_font();
     lv_obj_t *hero = instrument_card(content, 0, 0, 408, 113);
     instrument_text(hero, "当前气压", 16, 13, 160, INSTRUMENT_MUTED, small);
+    page->barometer_profile = instrument_text(hero, "", 170, 13, 140, INSTRUMENT_MUTED, small);
     page->pressure = instrument_text(hero, "--", 15, 36, 252, INSTRUMENT_BLUE, &lv_font_montserrat_48);
     instrument_text(hero, "hPa", 245, 65, 52, INSTRUMENT_BLUE, &lv_font_montserrat_16);
     instrument_text(hero, "温度", 316, 22, 75, INSTRUMENT_MUTED, small);

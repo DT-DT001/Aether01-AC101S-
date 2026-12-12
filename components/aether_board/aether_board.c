@@ -25,7 +25,6 @@ static esp_err_t configure_safe_outputs(void)
     const gpio_config_t outputs = {
         .pin_bit_mask = (1ULL << AETHER_GPIO_PA_ENABLE) |
                         (1ULL << AETHER_GPIO_LCD_AVDD_EN) |
-                        (1ULL << AETHER_GPIO_LCD_RST) |
                         (1ULL << AETHER_GPIO_TOUCH_RST) |
                         (1ULL << AETHER_GPIO_USB_SELECT),
         .mode = GPIO_MODE_OUTPUT,
@@ -36,7 +35,15 @@ static esp_err_t configure_safe_outputs(void)
     ESP_RETURN_ON_ERROR(gpio_config(&outputs), TAG, "configure safe outputs");
     gpio_set_level(AETHER_GPIO_PA_ENABLE, 0);
     gpio_set_level(AETHER_GPIO_LCD_AVDD_EN, 0);
-    gpio_set_level(AETHER_GPIO_LCD_RST, 0);
+    /* The CO5300 driver will reserve its own reset output. Hold reset low
+     * through rail startup, without first claiming it as another output. */
+    const gpio_config_t reset = {
+        .pin_bit_mask = 1ULL << AETHER_GPIO_LCD_RST, .mode = GPIO_MODE_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE, .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&reset), TAG, "prepare LCD reset");
+    ESP_RETURN_ON_ERROR(gpio_set_level(AETHER_GPIO_LCD_RST, 0), TAG, "latch LCD reset");
+    ESP_RETURN_ON_ERROR(gpio_set_direction(AETHER_GPIO_LCD_RST, GPIO_MODE_OUTPUT), TAG, "hold LCD reset");
     gpio_set_level(AETHER_GPIO_TOUCH_RST, 0);
     gpio_set_level(AETHER_GPIO_USB_SELECT, 0);
     return ESP_OK;
@@ -102,13 +109,13 @@ static void probe_sensors(aether_board_t *board)
     esp_err_t err = qmi8658a_new(board->system_lp_i2c, &board->imu);
     board->imu_ready = err == ESP_OK;
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "QMI8658A probe failed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "QMI8658 probe failed: %s", esp_err_to_name(err));
     }
 
     err = dps368_new(board->system_lp_i2c, &board->barometer);
     board->barometer_ready = err == ESP_OK;
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "DPS368 probe failed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "barometer probe failed: %s", esp_err_to_name(err));
     }
 
     err = pcf85063_new(board->system_lp_i2c, &board->rtc);
@@ -124,6 +131,9 @@ static esp_err_t init_audio(aether_board_t *board)
                                     AETHER_GPIO_AUDIO_I2C_SDA,
                                     AETHER_GPIO_AUDIO_I2C_SCL,
                                     &board->audio_i2c), TAG, "create audio I2C bus");
+    /* Keep driving low while handing the early boot outputs to their
+     * drivers. Re-reserving an output would conflict with our own GPIO. */
+    ESP_RETURN_ON_ERROR(gpio_set_pull_mode(AETHER_GPIO_PA_ENABLE, GPIO_FLOATING), TAG, "PA bias");
     const ac101s_audio_config_t cfg = {
         .i2c_bus = board->audio_i2c,
         .mclk = AETHER_GPIO_AC101S_MCLK,
@@ -133,6 +143,7 @@ static esp_err_t init_audio(aether_board_t *board)
         .dout = AETHER_GPIO_AC101S_SDIN,
         .din = AETHER_GPIO_AC101S_SDOUT,
         .pa_enable = AETHER_GPIO_PA_ENABLE,
+        .pa_output_ready = true,
         .sample_rate_hz = 48000,
     };
     return ac101s_audio_new(&cfg, &board->audio);
@@ -185,7 +196,8 @@ static esp_err_t init_touch(aether_board_t *board)
             .interrupt = 0,
         },
     };
-    return cst9220_new(board->touch_i2c, &cfg, &board->touch);
+    ESP_RETURN_ON_ERROR(gpio_set_pull_mode(AETHER_GPIO_TOUCH_RST, GPIO_FLOATING), TAG, "touch reset bias");
+    return cst9220_new_with_reset_output(board->touch_i2c, &cfg, &board->touch);
 }
 
 static void compare_system_bus_with_hp(aether_board_t *board)
@@ -284,8 +296,8 @@ esp_err_t aether_board_init_display(aether_board_t *board)
         .bldo1_mv = CONFIG_AETHER_POWER_BLDO1_MV,
         .cldo1_mv = CONFIG_AETHER_POWER_CLDO1_MV,
         .cldo3_mv = CONFIG_AETHER_POWER_CLDO3_MV,
-        /* Retain the existing ALDO2 compatibility policy. On AC101S the
-         * sensors are supplied by the RTC LDO through VCC_RTC/SS_VDD. */
+        /* ALDO2 is part of the run profile. The AC101S RTC, IMU and
+         * barometer remain on VCC_RTC even when switched rails go off. */
         .enable_sensor_rail = true,
         .enable_codec_rail = CONFIG_AETHER_ENABLE_AUDIO,
         .enable_sd_rail = false,

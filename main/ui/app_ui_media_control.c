@@ -38,8 +38,11 @@ void app_ui_media_control_gate(app_ui_t *ui, bool blocked, bool invalidate)
 {
     if (!ui || !ui->media_control_queue) return;
     portENTER_CRITICAL(&ui->media_control_lock);
+    /* Temporary owners (USB, intercom and asynchronous release) may be
+     * acquired and released before an in-flight producer reaches xQueueSend.
+     * Advance once at acquisition, even without an explicit page change. */
+    if (invalidate || (blocked && !ui->media_control_blocked)) ++ui->media_control_epoch;
     ui->media_control_blocked = blocked;
-    if (invalidate) ++ui->media_control_epoch;
     portEXIT_CRITICAL(&ui->media_control_lock);
 }
 
@@ -47,13 +50,13 @@ esp_err_t app_ui_queue_media_control(app_ui_t *ui, aether_bluetooth_remote_actio
 {
     if (!ui || !ui->media_control_queue || action < AETHER_BT_REMOTE_PLAY ||
         action > AETHER_BT_REMOTE_VOLUME_DOWN) return ESP_ERR_INVALID_ARG;
-    if (recorder_owns_audio() || app_io_usb_storage_blocked(ui->io)) return ESP_ERR_INVALID_STATE;
     remote_command_t command = {.action = action};
     portENTER_CRITICAL(&ui->media_control_lock);
     const bool blocked = ui->media_control_blocked;
     command.epoch = ui->media_control_epoch;
     portEXIT_CRITICAL(&ui->media_control_lock);
-    if (blocked) return ESP_ERR_INVALID_STATE;
+    if (blocked || app_ui_input_blocked(ui) || recorder_owns_audio() ||
+        app_io_usb_storage_blocked(ui->io)) return ESP_ERR_INVALID_STATE;
     return xQueueSend(ui->media_control_queue, &command, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 

@@ -13,6 +13,8 @@ typedef struct {
     app_ui_t *ui;
     aether_recorder_handle_t recorder;
     uint32_t generation;
+    uint32_t prepare_media_generation;
+    app_audio_input_t prepare_input;
     bool pending, stopping, gated;
     bool denoise_enabled, denoise_supported;
     uint8_t input_options;
@@ -31,12 +33,20 @@ static void recorder_cleanup(app_ui_t *ui);
 static recorder_page_t *event_page(lv_event_t *event)
 {
     app_ui_t *ui = lv_event_get_user_data(event);
-    return ui && ui->page_cleanup == recorder_cleanup ? ui->page_context : NULL;
+    return ui && ui->page_cleanup == recorder_cleanup &&
+        lv_obj_get_screen(lv_event_get_current_target_obj(event)) == ui->screen ? ui->page_context : NULL;
 }
 
 static bool recorder_storage_ready(app_ui_t *ui)
 {
-    return aether_media_fs_path_ready(ui->storage, AETHER_STORAGE_MOUNT_POINT);
+    return !app_io_usb_storage_blocked(ui->io) &&
+        aether_media_fs_path_ready(ui->storage, AETHER_STORAGE_MOUNT_POINT);
+}
+
+static bool recorder_input_ready(const app_audio_system_snapshot_t *audio)
+{
+    return audio->ready && audio->input == audio->applied_input &&
+        (audio->input != APP_AUDIO_INPUT_USB || audio->usb_capture_connected);
 }
 
 static void enabled(lv_obj_t *object, bool value)
@@ -57,13 +67,24 @@ static void prepared(app_ui_t *ui, const app_io_result_t *result)
 {
     if (ui->page_cleanup != recorder_cleanup) return;
     recorder_page_t *page = ui->page_context;
-    if (!page || page->generation != ui->page_generation ||
+    if (!page || !page->pending || page->generation != ui->page_generation ||
         result->generation != page->generation) return;
     page->pending = false;
     page->command_error = result->error;
-    if (result->error == ESP_OK)
-        page->command_error = aether_recorder_start_mode(page->recorder, page->denoise_enabled ?
-            AETHER_RECORDER_VOICE_DENOISE : AETHER_RECORDER_ORIGINAL);
+    if (result->error == ESP_OK) {
+        /* Saving a previous stream can take several seconds. Do not start a
+         * capture on a replacement TF card or a different microphone. */
+        app_audio_system_snapshot_t audio;
+        app_audio_system_get_snapshot(&audio);
+        if (!recorder_storage_ready(ui) || !recorder_input_ready(&audio) ||
+            page->prepare_input != audio.input || page->prepare_media_generation !=
+            aether_media_fs_generation(ui->storage, AETHER_STORAGE_MOUNT_POINT)) {
+            page->command_error = ESP_ERR_INVALID_STATE;
+        } else {
+            page->command_error = aether_recorder_start_mode(page->recorder, page->denoise_enabled ?
+                AETHER_RECORDER_VOICE_DENOISE : AETHER_RECORDER_ORIGINAL);
+        }
+    }
     update_page(page);
 }
 
@@ -75,8 +96,9 @@ static void start_event(lv_event_t *event)
         aether_recorder_get_status(page->recorder, &status) != ESP_OK || status.active) return;
     app_audio_system_snapshot_t audio;
     app_audio_system_get_snapshot(&audio);
-    if (!audio.ready || audio.input != audio.applied_input ||
-        (audio.input == APP_AUDIO_INPUT_USB && !audio.usb_capture_connected)) return;
+    if (!recorder_input_ready(&audio) || !recorder_storage_ready(page->ui)) return;
+    page->prepare_input = audio.input;
+    page->prepare_media_generation = aether_media_fs_generation(page->ui->storage, AETHER_STORAGE_MOUNT_POINT);
     page->pending = true;
     page->command_error = ESP_OK;
     gate(page, true);
@@ -112,7 +134,8 @@ static void replay_event(lv_event_t *event)
     aether_recorder_status_t status;
     if (!page || page->pending || page->stopping || !page->recorder ||
         aether_recorder_get_status(page->recorder, &status) != ESP_OK || status.active ||
-        status.state != AETHER_RECORDER_FINISHED || !status.path[0] || !status.data_bytes) return;
+        status.state != AETHER_RECORDER_FINISHED || !status.path[0] || !status.data_bytes ||
+        !recorder_storage_ready(page->ui)) return;
     /* The next page owns its copy; no recorder-page pointer crosses navigation. */
     app_ui_t *ui = page->ui;
     app_open_music_path(ui, status.path);
@@ -122,7 +145,7 @@ static void replay_event(lv_event_t *event)
 static void browse_event(lv_event_t *event)
 {
     recorder_page_t *page = event_page(event);
-    if (page && !page->pending && !page->gated) {
+    if (page && !page->pending && !page->gated && recorder_storage_ready(page->ui)) {
         app_ui_t *ui = page->ui;
         app_open_files_path(ui, AETHER_STORAGE_MOUNT_POINT "/Recordings");
         ui->page_back = app_open_recorder;
@@ -213,13 +236,12 @@ static void update_page(recorder_page_t *page)
     const uint16_t selected = audio.input == APP_AUDIO_INPUT_USB ? 1 : 0;
     if (!lv_dropdown_is_open(page->input) && lv_dropdown_get_selected(page->input) != selected)
         lv_dropdown_set_selected(page->input, selected);
-    const bool input_ready = audio.ready && audio.input == audio.applied_input &&
-        (audio.input != APP_AUDIO_INPUT_USB || audio.usb_capture_connected);
+    const bool input_ready = recorder_input_ready(&audio);
     const bool can_start = ready && mounted && !busy && input_ready;
     enabled(page->input, audio.ready && !busy);
     enabled(page->denoise, ready && page->denoise_supported && !busy);
-    const bool denoise_active = busy ? status.mode == AETHER_RECORDER_VOICE_DENOISE :
-                                        page->denoise_enabled;
+    const bool denoise_active = status.active && !page->pending ?
+        status.mode == AETHER_RECORDER_VOICE_DENOISE : page->denoise_enabled;
     app_ui_label_text(page->denoise_label, denoise_active ? "AI降噪开" : "AI降噪关");
     if (denoise_active) lv_obj_add_state(page->denoise, LV_STATE_CHECKED);
     else lv_obj_remove_state(page->denoise, LV_STATE_CHECKED);
@@ -228,8 +250,8 @@ static void update_page(recorder_page_t *page)
         (status.state == AETHER_RECORDER_RECORDING || status.state == AETHER_RECORDER_PAUSED));
     enabled(page->stop, ready && status.active && !page->pending && !page->stopping &&
         status.state != AETHER_RECORDER_SAVING);
-    enabled(page->replay, ready && aether_media_fs_path_ready(page->ui->storage, status.path) && !busy && status.state == AETHER_RECORDER_FINISHED &&
-        status.path[0] && status.data_bytes);
+    enabled(page->replay, ready && mounted && !busy && status.state == AETHER_RECORDER_FINISHED &&
+        status.path[0] && status.data_bytes && aether_media_fs_path_ready(page->ui->storage, status.path));
     enabled(page->browse, mounted && !busy);
 
     const char *state = "准备录音";
@@ -264,14 +286,17 @@ static void update_page(recorder_page_t *page)
 
     const esp_err_t error = page->command_error != ESP_OK ? page->command_error : status.last_error;
     if (!ready) app_ui_label_text(page->message, "录音服务未就绪，请返回后重试");
+    else if ((error == ESP_OK || page->command_error == ESP_ERR_INVALID_STATE) &&
+             audio.input == APP_AUDIO_INPUT_USB && !audio.usb_capture_connected)
+        app_ui_label_text(page->message, "USB 麦克风已断开\n请重新连接或选择板载麦克风");
+    else if (!mounted && app_io_usb_storage_blocked(page->ui->io))
+        app_ui_label_text(page->message, "存储设备正在使用中");
     else if (error != ESP_OK) {
         if (status.last_error == error && status.detail[0]) app_ui_label_text(page->message, status.detail);
         else app_ui_label_fmt(page->message, "操作失败：%s\n请检查存储设备和麦克风连接", esp_err_to_name(error));
     }
     else if (!mounted) app_ui_label_text(page->message, "请插入 TF 卡");
     else if (page->pending) app_ui_label_text(page->message, "正在检查存储设备…");
-    else if (audio.input == APP_AUDIO_INPUT_USB && !audio.usb_capture_connected)
-        app_ui_label_text(page->message, "USB 麦克风已断开\n请重新连接或选择板载麦克风");
     else if (!input_ready) app_ui_label_text(page->message, "正在切换录音输入，请稍候…");
     else if (page->stopping || status.state == AETHER_RECORDER_SAVING)
         app_ui_label_text(page->message, "正在写入 WAV 文件头，请稍候…");

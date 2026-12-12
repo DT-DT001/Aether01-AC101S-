@@ -31,6 +31,7 @@ struct app_ui {
     portMUX_TYPE media_control_lock;
     uint32_t media_control_epoch,page_generation;
     bool media_control_blocked,io_media_pending;
+    bool media_active,touch_restore_pending;
     void (*io_complete)(app_ui_t *,const app_io_result_t *);
     app_io_handle_t io;
     lv_timer_t *service_timer;
@@ -52,6 +53,7 @@ void lv_timer_set_period(lv_timer_t *,uint32_t);
 void lv_timer_ready(lv_timer_t *);
 void *lv_timer_get_user_data(lv_timer_t *);
 void test_service_timer(lv_timer_t *);
+uint32_t test_service_period_ms(const app_ui_t *,bool,bool,esp_err_t);
 void app_usb_storage_notice(app_ui_t *);
 esp_err_t app_power_get_status(const app_power_t *,app_power_status_t *);
 bool app_ui_input_blocked(const app_ui_t *);

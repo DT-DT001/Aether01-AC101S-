@@ -28,6 +28,8 @@ typedef struct {
     uint32_t drag_duration_ms;
     char drag_track[192];
     bool was_mounted;
+    const char *catalog_source;
+    uint32_t catalog_generation;
     bool resume_checked;
     bool resume_directory;
     bool refresh_pending;
@@ -66,6 +68,12 @@ static bool music_storage_ready(app_ui_t *ui, const char *path)
 }
 
 static void music_cleanup(app_ui_t *ui);
+
+static bool catalog_current(const music_page_t *p)
+{
+    return p->was_mounted && music_storage_ready(p->ui, p->catalog_source) &&
+        aether_media_fs_generation(p->ui->storage, p->catalog_source) == p->catalog_generation;
+}
 
 static music_page_t *page(lv_event_t *e)
 {
@@ -213,7 +221,7 @@ static void music_show_panel(music_page_t *p, lv_obj_t *panel, lv_obj_t *launche
 
 static bool select_path(music_page_t *p, const char *path)
 {
-    if (p->loading || !p->ui->audio_player || !path || !path[0]) return false;
+    if (p->loading || !p->ui->audio_player || !path || !path[0] || !catalog_current(p)) return false;
     size_t selected = p->count;
     for (size_t i = 0; i < p->count; ++i) if (!strcmp(path, p->entries[i].path)) { selected = i; break; }
     if (selected == p->count) {
@@ -317,6 +325,33 @@ static void render_library(music_page_t *p)
     app_scroll_list_set_count(&p->tracks, p->count);
     if (p->count) app_ui_label_fmt(p->library_count, "%u 首", (unsigned)p->count);
     else app_ui_label_text(p->library_count, "曲库为空");
+}
+
+/* A cable or card can be replaced entirely between UI timer ticks. Neither
+ * an index nor an explicitly requested filename belongs to the next volume.
+ * Retire the backend via its normal close barrier before queuing a rescan. */
+static bool retire_stale_catalog(music_page_t *p)
+{
+    if (!p->was_mounted || app_io_usb_storage_blocked(p->ui->io) || catalog_current(p)) return false;
+    p->was_mounted = false;
+    p->requested_path[0] = '\0';
+    p->retry_at_us = 0;
+    p->refresh_pending = false;
+    p->dragging_seek = false;
+    p->count = 0;
+    render_library(p);
+    free(p->entries);
+    p->entries = NULL;
+    update_lyrics(p, &(aether_audio_player_status_t){0}, false);
+    app_ui_label_text(p->title, "请选择音乐");
+    app_ui_label_text(p->play_label, LV_SYMBOL_PLAY);
+    app_ui_label_text(p->track_count, "");
+    app_ui_label_text(p->duration, "00:00");
+    app_ui_label_text(p->elapsed, "00:00");
+    lv_slider_set_value(p->progress, 0, LV_ANIM_OFF);
+    app_ui_label_text(p->status, "存储设备已变化");
+    (void)app_io_release_media(p->ui->io);
+    return true;
 }
 
 static void list_show(lv_event_t *e)
@@ -518,7 +553,9 @@ static void loaded(app_ui_t *ui, const app_io_result_t *result)
     music_page_t *p = ui->page_context;
     if (!p) return;
     p->loading = false;
+    if (retire_stale_catalog(p)) return;
     if (result->playlist_prepared) {
+        app_scroll_list_set_count(&p->tracks, 0);
         free(p->entries); p->entries = NULL; p->count = 0;
     }
     if (restore_catalog_position(p, result)) return;
@@ -527,7 +564,7 @@ static void loaded(app_ui_t *ui, const app_io_result_t *result)
         if (result->error == ESP_ERR_INVALID_STATE && p->was_mounted && music_storage_ready(ui, p->library_dir))
             retry_catalog_later(p);
         app_ui_label_text(p->status, result->error == ESP_OK || result->error == ESP_ERR_NOT_FOUND ?
-                          "未找到 WAV/MP3：请放入 Music 文件夹或根目录" : "曲库读取失败，请检查 TF 卡后刷新");
+                          "未找到 WAV、MP3 或 M4A 文件" : "曲库读取失败，请检查存储设备后刷新");
         /* Only a successful scan proves that app_io completed the NES/video
          * stop barriers. NOT_FOUND can also come from storage acquisition;
          * no error result is permission to start another audio owner. */
@@ -568,6 +605,15 @@ static void refresh_catalog(music_page_t *p)
 {
     if (p->lyric_loading) { p->refresh_pending = true; return; }
     p->refresh_pending = false;
+    /* Explicit directories are owned by the page, default roots are static. */
+    p->catalog_source = p->library_dir[0] ? p->library_dir : aether_media_fs_default_root(p->ui->storage);
+    p->catalog_generation = aether_media_fs_generation(p->ui->storage, p->catalog_source);
+    p->was_mounted = music_storage_ready(p->ui, p->catalog_source);
+    if (!p->was_mounted) {
+        p->requested_path[0] = '\0';
+        app_ui_label_text(p->status, "存储设备未就绪");
+        return;
+    }
     app_io_request_t request = {.operation = APP_IO_CATALOG, .filter = APP_IO_MUSIC, .limit = 4096};
     /* Opening through the file browser scans that directory as its playlist. */
     strlcpy(request.path, p->library_dir, sizeof(request.path));
@@ -582,13 +628,13 @@ static void refresh_event(lv_event_t *e)
     music_page_t *p = page(e);
     /* One preparation owns ui->io_complete. A held key/repeated tap must not
      * overwrite it or queue repeated filesystem scans during playback. */
-    if (p && !p->loading) { p->catalog_retries = 0; refresh_catalog(p); }
+    if (p && !p->loading && !retire_stale_catalog(p)) { p->catalog_retries = 0; refresh_catalog(p); }
 }
 
 static void play_event(lv_event_t *e)
 {
     music_page_t *p = page(e);
-    if (!p || !p->ui->audio_player) return;
+    if (!p || !p->ui->audio_player || !catalog_current(p)) return;
     aether_audio_player_status_t s;
     if (aether_audio_player_get_status(p->ui->audio_player, &s) != ESP_OK || s.closing) return;
     if (s.active) {
@@ -609,13 +655,13 @@ static void stop_event(lv_event_t *e)
 static void previous_event(lv_event_t *e)
 {
     music_page_t *p = page(e);
-    if (p && !p->loading && p->ui->audio_player) aether_audio_player_next(p->ui->audio_player, -1);
+    if (p && !p->loading && p->ui->audio_player && catalog_current(p)) aether_audio_player_next(p->ui->audio_player, -1);
 }
 
 static void next_event(lv_event_t *e)
 {
     music_page_t *p = page(e);
-    if (p && !p->loading && p->ui->audio_player) aether_audio_player_next(p->ui->audio_player, 1);
+    if (p && !p->loading && p->ui->audio_player && catalog_current(p)) aether_audio_player_next(p->ui->audio_player, 1);
 }
 
 static void repeat_event(lv_event_t *e)
@@ -735,6 +781,7 @@ static void music_timer(lv_timer_t *timer)
     if (!p) return;
     if (!p->active_panel) refresh_volume(p);
     if (!ui->audio_player) return;
+    if (!p->loading && retire_stale_catalog(p)) return;
     aether_audio_player_status_t s = {0};
     /* The outgoing page can still be releasing a recording or song. */
     if (aether_audio_player_get_status(ui->audio_player, &s) != ESP_OK || s.closing) {

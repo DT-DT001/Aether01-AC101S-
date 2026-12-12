@@ -11,7 +11,7 @@ out=root/'build/host_music_refresh';out.mkdir(parents=True,exist_ok=True)
 binary=out/'music_refresh'
 flags=['gcc','-std=c11','-O1','-g','-Wall','-Wextra','-Werror',
        '-fsanitize=address,undefined','-ffunction-sections','-fdata-sections',
-       '-DLV_CONF_INCLUDE_SIMPLE','-DLV_CONF_SUPPRESS_DEFINE_CHECK=1','-D_DEFAULT_SOURCE',
+       '-DLV_CONF_INCLUDE_SIMPLE','-DLV_CONF_SUPPRESS_DEFINE_CHECK=1','-D_DEFAULT_SOURCE','-DAETHER_TEST_MUSIC_HOTPLUG',
        *['-I'+str(p) for p in [root/'tests/volume_ui/stubs',root/'tests/reader_ui/stubs',
          root/'tests/home_ui/stubs',root/'tests/reader_ui',root/'main',root/'main/ui',
          root/'components/aether_usb_host/include',root/'components/aether_usb_audio/include',

@@ -6,9 +6,13 @@ The ESP-IDF 6.1 Bluedroid service manages two roles on the same Classic Bluetoot
 | --- | --- |
 | 蓝牙 → 音频输出 | A2DP Source discovers and connects to the selected headphones or speaker. Disconnecting there ends only the audio link. |
 | 蓝牙 → 蓝牙键鼠 | HID Device accepts a connection from a compatible host during pairing. The device prompts for confirmation and remembers the approved host in NVS. While HID stays enabled, it can reconnect to that host after an unexpected link loss. |
-| 电脑键鼠 → 无线键盘 / 飞鼠 / OBS | All three modes use the same HID link. Leaving the page stops motion sampling and releases pending keys and mouse buttons while keeping the host connected. |
+| 空中飞鼠 / OBS | Both modes use the same HID link. Leaving the page stops motion sampling and releases pending keys and mouse buttons while keeping the host connected. |
 
 Back navigation and the long-press exit leave Wi-Fi and both Bluetooth links running. **关闭键鼠** stops only HID, leaving requested audio enabled. **关闭全部蓝牙** and system shutdown request teardown of both Bluetooth roles. Closing the audio settings page leaves its connection running.
+
+The first controller DMA admission check and controller startup share a bounded guard with Wi-Fi startup. This excludes simultaneous driver allocation during the check. It does not reserve memory against unrelated tasks. Once both Bluetooth roles are idle and the host has closed, the manager blocks on a wake queue until a role request or terminal cleanup. The active HID/report and audio service interval stays at 10 ms.
+
+Audio commands carry a session number. A radio-off request invalidates outstanding commands. A2DP notifications must match the selected pending or connected peer address. Media keys arriving without a connected audio role are discarded.
 
 The configuration enables `BT_ENABLED`, `BT_BLUEDROID_ENABLED`, `BT_CLASSIC_ENABLED`, `BT_A2DP_ENABLE` and `BTDM_CTRL_MODE_BR_EDR_ONLY`. HID Device is enabled for AC101S. The controller uses the SDK default two ACL slots. A2DP and AVRCP for one peer share an ACL, and the HID host can use the other. Audio output initiates its own connections. The HID service controls the inbound discovery and reconnection windows and defers starting them while Bluetooth audio is discovering or connecting.
 

@@ -338,12 +338,25 @@ static void test_theme(app_ui_t *ui, lv_display_t *display)
     snapshot(display, "theme-picker-preview.ppm");
     tap(picker->apply);
     assert(picker->saving && !picker->pixels && !app_theme_wallpaper());
+    tap(lv_obj_get_child(ui->screen, 0));
+    assert(picker->saving && picker->pending_exit == gallery_viewer_back);
+    run_worker();
+    advance(60);
+    assert(ui->page_context == picker && !picker->viewer && !picker->pending_exit &&
+           !picker->saving && ui->page_back == app_open_theme && app_theme_wallpaper());
+    tap(picker->rows.rows[0]);
+    run_worker();
+    advance(60);
+    tap(picker->apply);
+    assert(picker->saving && !picker->pending_exit);
     mounted[0] = false;
     ++generations[0];
     advance(60);
     assert(picker->saving && picker->viewer);
     run_worker();
     advance(60);
+    assert(ui->page_cleanup == theme_cleanup);
+    puts("PASS Back during wallpaper save closes only the first preview and cannot hijack a later save");
     theme = ui->page_context;
     const lv_image_dsc_t *source = app_theme_wallpaper();
     assert(source && source->header.w == 300 && source->header.h == 480);

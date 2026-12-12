@@ -38,5 +38,22 @@ int main(void){
  u.exit_denied=false;++fake_now;
  app_ui_queue_user_key(&u,fake_now);service_user_key(&u);assert(u.homes==3);
  app_ui_queue_user_key(NULL,fake_now);app_ui_set_user_key_exit(NULL,true);
+ for(unsigned i=0;i<100;++i){
+    const unsigned before=u.homes;
+    app_ui_set_user_key_exit(&u,true);
+    const int64_t pressed=++fake_now;
+    app_ui_queue_user_key(&u,pressed);
+    assert(u.user_key_exit_pending&&!u.user_key_exit_armed);
+    u.blocked=true;++fake_now;reset_user_key_window(&u);
+    assert(!u.user_key_exit_pending&&u.user_key_exit_armed);
+    app_ui_queue_user_key(&u,++fake_now);
+    u.blocked=false;++fake_now;reset_user_key_window(&u);
+    app_ui_queue_user_key(&u,pressed);
+    service_user_key(&u);assert(u.homes==before&&u.user_key_exit_armed);
+    app_ui_queue_user_key(&u,++fake_now);service_user_key(&u);assert(u.homes==before+1);
+    app_ui_set_user_key_exit(&u,false);reset_user_key_window(&u);
+    assert(!u.user_key_exit_armed);
+ }
+ puts("PASS 100 suspend/resume windows consume pending exits and reject pre-sleep key timestamps");
  puts("PASS actual UI user-key publication/navigation: one-shot/loading exit, page epoch rejects stale events, shutdown gating and cancellation");
 }

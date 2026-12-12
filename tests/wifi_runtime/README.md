@@ -51,6 +51,9 @@ Covered behavior:
   the previous radio epoch are ignored across a deterministic OFF/ON sequence.
   DHCP success requires matching current SSID/BSSID/AP info; stale LOST_IP while
   associating cannot consume a reconnect attempt.
+- Driver admission while the other radio holds the startup guard, blocking
+  idle wait, delayed DHCP while a LOST_IP cancellation is pending, AP change
+  during that cancellation, and missing STA_START or disconnect completion.
 
 Set `AETHER_TEST_OUTPUT` to an absolute private directory when validating concurrently.
 

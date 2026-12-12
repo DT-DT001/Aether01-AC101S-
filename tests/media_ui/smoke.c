@@ -18,6 +18,7 @@ static app_audio_system_snapshot_t master={.ready=true,.master_volume=35};
 static app_ui_t *active_ui;
 static lv_indev_t *input;
 static bool held,touch_enabled=true,immediate_preview;
+static bool defer_screen_delete;
 static bool storage_mounted=true,usb_blocked;
 static unsigned catalog_calls;
 static size_t catalog_fixture_count;
@@ -111,7 +112,7 @@ lv_obj_t *app_ui_begin_page(app_ui_t *ui,const char *title)
     lv_obj_t *b=lv_button_create(ui->screen);lv_obj_set_pos(b,14,12);lv_obj_set_size(b,72,44);lv_obj_add_event_cb(b,header_back,LV_EVENT_CLICKED,ui);
     app_ui_add_text(b,LV_SYMBOL_LEFT,LV_ALIGN_CENTER,0,0,0xFFFFFF,&lv_font_montserrat_16);app_ui_add_text(ui->screen,title,LV_ALIGN_TOP_MID,0,20,0xFFFFFF,app_ui_chinese_font_size(24));
     ui->content=lv_obj_create(ui->screen);lv_obj_set_size(ui->content,448,394);lv_obj_align(ui->content,LV_ALIGN_BOTTOM_MID,0,-14);lv_obj_set_style_pad_all(ui->content,20,0);lv_obj_set_style_border_width(ui->content,0,0);
-    lv_screen_load(ui->screen);if(old)lv_obj_delete(old);return ui->content;
+    lv_screen_load(ui->screen);if(old && !defer_screen_delete)lv_obj_delete(old);return ui->content;
 }
 void app_ui_show_home(app_ui_t *ui){app_ui_begin_page(ui,"主页");}
 bool app_ui_go_back(app_ui_t *ui)
@@ -225,6 +226,32 @@ static void test_seek_feedback(app_ui_t *ui)
     click(ui,"重试");assert(video.state==AETHER_VIDEO_STARTING&&ui->media_started);send_click(ui,"返回");
     puts("PASS seek submission rejection is distinct from full backend failure; neither is hidden and retry retains real seeking");
 }
+static void test_deferred_video_events(app_ui_t *ui)
+{
+    app_open_video_path(ui, "/sdcard/Video/first.mp4");
+    deliver(ui, ESP_OK);
+    lv_obj_t *old = ui->screen, *progress = slider(old, 1000), *volume = slider(old, 100);
+    lv_obj_t *back = lv_obj_get_parent(find(old, "返回"));
+    lv_obj_t *stop = lv_obj_get_parent(find(old, "停止"));
+    defer_screen_delete = true;
+    app_open_video_path(ui, "/sdcard/Video/second.mp4");
+    defer_screen_delete = false;
+    deliver(ui, ESP_OK);
+    video = (aether_video_status_t){.state=AETHER_VIDEO_PLAYING, .duration_ms=80000, .seek_supported=true};
+    advance(120);
+    const unsigned seeks = seek_attempts, commits = volume_commits, stops = video_stops;
+    lv_obj_send_event(progress, LV_EVENT_PRESSED, NULL);
+    lv_obj_send_event(progress, LV_EVENT_RELEASED, NULL);
+    lv_obj_send_event(volume, LV_EVENT_RELEASED, NULL);
+    advance(120);
+    assert(seek_attempts == seeks && volume_commits == commits);
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    lv_obj_send_event(back, LV_EVENT_CLICKED, NULL);
+    assert(ui->media_started && video_stops == stops && video.state == AETHER_VIDEO_PLAYING);
+    lv_obj_delete(old);
+    app_ui_show_home(ui);
+    puts("PASS late seek, volume, stop and back events from the retired screen cannot affect the next video");
+}
 static void test_errors(app_ui_t *ui)
 {
     app_open_video_path(ui,"/sdcard/Video/test.avi");deliver(ui,ESP_FAIL);advance(120);assert(strstr(lv_label_get_text(ui->app_obj[1]),"视频准备失败"));
@@ -291,6 +318,9 @@ static void test_storage_ready(app_ui_t *ui)
         unsigned before=catalog_calls;storage_mounted=true;advance(550);
         assert(catalog_calls==before&&!ui->io_complete);
         usb_blocked=false;advance(550);assert(catalog_calls==before+1&&ui->io_complete);
+        storage_mounted=false;advance(550);
+        storage_mounted=true;advance(550);
+        assert(catalog_calls==before+1&&ui->io_complete);
         deliver(ui,ESP_OK);advance(550);assert(catalog_calls==before+1&&!ui->io_complete);
     }
     puts("PASS video/NES catalogs wait for remount plus USB-gate release, then auto-refresh exactly once");
@@ -352,6 +382,7 @@ int main(int argc,char **argv)
     input=lv_indev_create();lv_indev_set_type(input,LV_INDEV_TYPE_POINTER);lv_indev_set_display(input,d);lv_indev_set_read_cb(input,read_input);lv_timer_set_period(lv_indev_get_read_timer(input),8);
     app_ui_t ui={.storage=(void*)1,.io=(void*)2,.video_player=(void*)1,.nes=(void*)1,.touch_indev=input};assert(app_frames_new(&ui.frames)==ESP_OK);active_ui=&ui;
     test_video(&ui);test_seek_feedback(&ui);test_errors(&ui);test_storage_ready(&ui);test_catalog_end(&ui);test_nes(&ui);test_nes_smaller_display(&ui);
+    test_deferred_video_events(&ui);
     for(unsigned i=0;i<100;++i){app_open_video_path(&ui,"/sdcard/Video/test.avi");deliver(&ui,ESP_OK);app_open_nes_path(&ui,"/sdcard/ROMs/test.nes");deliver(&ui,ESP_OK);app_ui_show_home(&ui);assert(!ui.media_active&&!ui.timer&&!ui.page_context&&lv_mem_test()==LV_RESULT_OK);}
     active_ui=NULL;lv_obj_delete(ui.screen);app_frames_delete(ui.frames);lv_indev_delete(input);lv_display_delete(d);assert(lv_mem_test()==LV_RESULT_OK);lv_deinit();puts("PASS 100 fullscreen video/NES/home rebuilds with actual app_frames and LVGL allocator integrity; synthetic clips are not board performance");return 0;
 }

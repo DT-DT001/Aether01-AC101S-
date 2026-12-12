@@ -14,7 +14,7 @@
 
 extern const lv_font_t font_16, font_24;
 static uint16_t framebuffer[480 * 480], draw_buffer[480 * 40];
-static unsigned opened;
+static unsigned opened, weather_refreshes, flushes;
 static lv_timer_cb_t update_callback;
 static aether_wifi_status_t wifi = {.enabled = true, .connected = true};
 static aether_bluetooth_status_t bluetooth = {.enabled = true};
@@ -46,9 +46,7 @@ aether_bluetooth_handle_t app_audio_system_bluetooth(void) {return (void*)1;}
 esp_err_t aether_bluetooth_get_status(aether_bluetooth_handle_t handle,aether_bluetooth_status_t *s) {assert(handle);*s=bluetooth;return ESP_OK;}
 esp_err_t aether_bluetooth_hid_get_status(aether_bluetooth_handle_t handle,aether_bluetooth_hid_status_t *s) {assert(handle);*s=(aether_bluetooth_hid_status_t){0};return ESP_OK;}
 void app_weather_get(app_weather_snapshot_t *s) {*s=weather;}
-void app_weather_refresh(bool manual) {assert(!manual);}
-const char *app_weather_city(unsigned city) {assert(city==0);return "上海";}
-const char *app_weather_condition(unsigned code) {assert(code==1);return "少云";}
+void app_weather_refresh(bool manual) {assert(!manual&&wifi.connected);++weather_refreshes;}
 void app_tools_get_snapshot(app_tools_snapshot_t *s) {*s=tools;}
 int64_t esp_timer_get_time(void) {return 1000000LL+(int64_t)lv_tick_get()*1000;}
 const char *esp_err_to_name(esp_err_t error) {return error?"ESP_ERR_INVALID_STATE":"ESP_OK";}
@@ -84,7 +82,7 @@ APP(motion,13) APP(barometer,14) APP(displacement,15) APP(pc_remote,16)
 APP(obs_switcher,17) APP(intercom,18) APP(gps,19) APP(camera,20) APP(gallery,21)
 APP(calculator,22) APP(theme,23)
 static void flush(lv_display_t *d,const lv_area_t *a,uint8_t *p)
-{const uint16_t *s=(const uint16_t*)p;for(int y=a->y1;y<=a->y2;++y)for(int x=a->x1;x<=a->x2;++x){assert(x>=0&&x<480&&y>=0&&y<480);framebuffer[y*480+x]=*s++;}lv_display_flush_ready(d);}
+{++flushes;const uint16_t *s=(const uint16_t*)p;for(int y=a->y1;y<=a->y2;++y)for(int x=a->x1;x<=a->x2;++x){assert(x>=0&&x<480&&y>=0&&y<480);framebuffer[y*480+x]=*s++;}lv_display_flush_ready(d);}
 static void read_input(lv_indev_t *in,lv_indev_data_t *data)
 {(void)in;data->point=point;data->state=held?LV_INDEV_STATE_PRESSED:LV_INDEV_STATE_RELEASED;}
 static void advance(unsigned ms)
@@ -191,6 +189,74 @@ static unsigned pixel_brightness(unsigned x, unsigned y)
     const unsigned blue = (pixel & 31) * 255 / 31;
     return (red * 299 + green * 587 + blue * 114) / 1000;
 }
+static uint32_t region_fingerprint(lv_obj_t *object)
+{
+    lv_area_t box;
+    lv_obj_get_coords(object,&box);
+    assert(box.x1>=0&&box.x2<480&&box.y1>=0&&box.y2<480);
+    uint32_t hash=2166136261u;
+    for(int y=box.y1;y<=box.y2;++y)
+        for(int x=box.x1;x<=box.x2;++x)
+            hash=(hash^framebuffer[y*480+x])*16777619u;
+    return hash;
+}
+static void test_weather(app_ui_t *ui, lv_display_t *display, const char *directory)
+{
+    const app_weather_snapshot_t initial = weather;
+    lv_obj_t *icon=lv_obj_get_child(lv_obj_get_parent(find(ui->screen,"上海")),0);
+    assert(lv_obj_get_width(icon)==96);
+    static const unsigned codes[]={0,1,3,45,61,71,95,999};
+    static const char *const names[]={"clear","cloudy","overcast","fog","rain","snow","storm","unknown"};
+    uint32_t fingerprints[8];
+    for(unsigned i=0;i<8;++i){
+        weather.weather_code=codes[i];
+        update_callback(ui->timer);
+        assert(find(ui->screen,app_weather_condition(codes[i])));
+        capture(display,directory,names[i]);
+        fingerprints[i]=region_fingerprint(icon);
+        for(unsigned j=0;j<i;++j)assert(fingerprints[j]!=fingerprints[i]);
+    }
+    weather.weather_code=86;update_callback(ui->timer);lv_refr_now(display);
+    assert(region_fingerprint(icon)==fingerprints[5]);
+    const unsigned before=flushes;
+    update_callback(ui->timer);lv_refr_now(display);
+    assert(flushes==before);
+    weather.valid=false;update_callback(ui->timer);lv_refr_now(display);
+    assert(region_fingerprint(icon)==fingerprints[7]);
+    weather=initial;update_callback(ui->timer);
+    puts("PASS eight distinct weather renderings, snow showers, invalid fallback and no idle redraw");
+}
+static unsigned timer_count(void)
+{
+    unsigned count=0;
+    for(lv_timer_t *t=lv_timer_get_next(NULL);t;t=lv_timer_get_next(t))++count;
+    return count;
+}
+static void test_live_drawer(app_ui_t *ui,lv_display_t *display)
+{
+    const unsigned before=weather_refreshes;
+    lv_obj_t *calendar=lv_obj_get_child(ui->content,2);
+    lv_obj_t *icon=lv_obj_get_child(lv_obj_get_child(ui->content,1),0);
+    lv_refr_now(display);
+    const uint32_t cloudy=region_fingerprint(icon);
+    assert(find(calendar,"3"));
+    telemetry.rtc.day=31;weather.weather_code=95;
+    update_callback(ui->timer);lv_refr_now(display);
+    assert(find(calendar,"31")&&region_fingerprint(icon)!=cloudy);
+    telemetry.rtc.oscillator_stopped=true;update_callback(ui->timer);
+    assert(find(calendar,"--"));
+    telemetry.rtc.oscillator_stopped=false;telemetry.rtc.day=3;weather.weather_code=1;
+    update_callback(ui->timer);lv_refr_now(display);
+    assert(find(calendar,"3")&&region_fingerprint(icon)==cloudy&&weather_refreshes==before);
+    puts("PASS drawer calendar and weather update from cache without starting a weather request");
+}
+static void check_scrollbar(app_ui_t *ui)
+{
+    lv_area_t horizontal,vertical,tile;
+    lv_obj_get_scrollbar_area(ui->content,&horizontal,&vertical);
+    lv_obj_get_coords(lv_obj_get_child(ui->content,3),&tile);
+    assert(vertical.x1>tile.x2&&vertical.x2<480&&vertical.y2<440);
+}
 static void test_wallpaper(app_ui_t *ui, lv_display_t *display, const char *directory)
 {
     wallpaper_enabled = true;
@@ -225,7 +291,7 @@ int main(int argc,char **argv)
     lv_group_set_default(keyboard_group);
     lv_display_set_flush_cb(display,flush);app_ui_t ui={.storage=(void*)1};
     app_ui_show_home(&ui);lv_obj_update_layout(ui.screen);
-    for(unsigned run=0;run<60;++run) {
+    for(unsigned run=0;run<100;++run) {
         unsigned deleted=0;
         lv_obj_t *old=ui.screen;
         lv_obj_add_event_cb(old,screen_deleted,LV_EVENT_DELETE,&deleted);
@@ -235,17 +301,19 @@ int main(int argc,char **argv)
         advance(30);assert(deleted==1&&lv_mem_test()==LV_RESULT_OK);
         app_ui_show_home(&ui);advance(30);
     }
-    puts("PASS event source screens survive callback dispatch and are retired by LVGL timers in all 60 cycles");
+    puts("PASS event source screens survive callback dispatch and are retired by LVGL timers in all 100 cycles");
     assert(!ui.content && !ui.user_key_exit_armed && !find(ui.screen,"音乐") &&
            !find(ui.screen,LV_SYMBOL_HOME));
     assert(!strcmp(lv_label_get_text(ui.home_time),"10:24"));
-    assert(find(ui.screen,"22°")&&find(ui.screen,"上海")&&find(ui.screen,"少云"));
+    assert(find(ui.screen,"22°")&&find(ui.screen,"上海")&&find(ui.screen,"多云"));
+    tools.battery_updated_ms=(uint32_t)(esp_timer_get_time()/1000);
     assert(find(ui.screen,"80")&&!find(ui.screen,"80%"));
     lv_obj_t *wifi_icon=find(ui.screen,LV_SYMBOL_WIFI);
     assert(wifi_icon&&lv_color_eq(lv_obj_get_style_text_color(wifi_icon,0),lv_color_hex(0xA4EBD4)));
     assert(find(ui.screen,LV_SYMBOL_BLUETOOTH)&&find(ui.screen,LV_SYMBOL_SD_CARD));
     check_home_layout(&ui);
     capture(display,argv[1],"home-desktop");
+    test_weather(&ui,display,argv[1]);
     test_wallpaper(&ui,display,argv[1]);
     lv_obj_t *desktop=ui.screen;
     tap(240,315);
@@ -269,6 +337,7 @@ int main(int argc,char **argv)
     pointer_up();
     assert(ui.content&&ui.user_key_exit_armed&&!ui.home_time&&opened==0);
     lv_obj_update_layout(ui.screen);
+    test_live_drawer(&ui,display);
     tap(70,104);
     assert(opened==1);
     return_from_focused_app(&ui,keyboard_group,0,0);
@@ -304,9 +373,12 @@ int main(int argc,char **argv)
     assert(find(ui.content,"无线对讲")&&find(ui.content,"定位"));
     assert(find(ui.content,"USB 摄像头")&&find(ui.content,"图库"));
     assert(find(ui.content,"姿态")&&find(ui.content,"计算器")&&find(ui.content,"主题"));
+    tools.battery_updated_ms=(uint32_t)(esp_timer_get_time()/1000);advance(1100);
     capture(display,argv[1],"drawer-top");
+    check_scrollbar(&ui);
     lv_obj_scroll_to_y(ui.content,1000,LV_ANIM_OFF);lv_obj_update_layout(ui.screen);
     assert(lv_obj_get_scroll_y(ui.content)>0);capture(display,argv[1],"drawer-bottom");
+    check_scrollbar(&ui);
     lv_obj_t *microphone=lv_obj_get_child(lv_obj_get_child(ui.content,10),0);
     lv_area_t area;lv_obj_get_coords(microphone,&area);
     point=(lv_point_t){.x=(area.x1+area.x2)/2,.y=area.y1+12};opened=0;
@@ -328,7 +400,7 @@ int main(int argc,char **argv)
     lv_obj_t *home_button=lv_obj_get_parent(home_label);
     assert(lv_obj_get_parent(home_button)==ui.screen&&lv_obj_has_flag(home_button,LV_OBJ_FLAG_CLICKABLE));
     lv_obj_get_coords(home_button,&area);
-    assert(area.x1>=0&&area.y1>=0&&area.x2<100&&area.y2<70);
+    assert(area.x1>=40&&area.y1>=16&&area.x2<100&&area.y2<70);
     lv_obj_t *drawer=ui.screen;
     tap((area.x1+area.x2)/2,(area.y1+area.y2)/2);
     assert(ui.screen!=drawer&&ui.home_time&&!ui.content&&!ui.user_key_exit_armed);
@@ -337,17 +409,36 @@ int main(int argc,char **argv)
     assert(ui.content&&ui.user_key_exit_armed&&!ui.home_time&&opened==23);
     assert(lv_obj_get_scroll_y(ui.content)==0&&
            lv_group_get_focused(keyboard_group)==lv_obj_get_child(ui.content,0));
-    return_home(&ui);
+    lv_obj_t *retired_home=lv_obj_get_parent(find(ui.screen,LV_SYMBOL_HOME));
+    app_ui_show_home(&ui);
+    lv_obj_t *current=ui.screen;
+    lv_obj_send_event(retired_home,LV_EVENT_CLICKED,NULL);
+    assert(ui.screen==current);
+    advance(50);
     puts("PASS Theme Back preserves scroll and focus; drawer Home taps to desktop; next upward swipe opens a fresh drawer at Clock without activating it");
     opened=0;
-    for(unsigned run=0;run<20;++run) {
+    const unsigned timers=timer_count();
+    for(unsigned run=0;run<100;++run) {
         int32_t x=70+(int32_t)(run%4)*110;
         swipe(x,380,x+8,141);
         assert(ui.content&&ui.user_key_exit_armed&&!ui.home_time&&opened==0);
+        for(unsigned i=0;i<app_home_app_count();++i) {
+            lv_obj_t *tile=lv_obj_get_child(ui.content,i);
+            lv_obj_send_event(tile,LV_EVENT_CLICKED,NULL);
+            assert(opened==i+1&&ui.drawer_focus_index==i);
+        }
+        opened=0;
+        const unsigned route=run%app_home_app_count();
+        lv_obj_t *tile=lv_obj_get_child(ui.content,route);
+        lv_obj_scroll_to_view(tile,LV_ANIM_OFF);
+        lv_obj_update_layout(ui.screen);lv_obj_get_coords(tile,&area);
+        tap((area.x1+area.x2)/2,(area.y1+area.y2)/2);
+        assert(opened==route+1&&ui.drawer_focus_index==route);
+        opened=0;
         return_home(&ui);
-        assert(lv_mem_test()==LV_RESULT_OK);
+        assert(lv_mem_test()==LV_RESULT_OK&&timer_count()==timers);
     }
-    puts("PASS 20 repeated native upward swipes and drawer-to-desktop returns across four starting columns");
+    puts("PASS 100 native swipes, 2300 route dispatches and 100 rotating pointer taps without timer growth");
     pointer_down(240,380);
     for(int32_t y=377;y>=320;y-=3) pointer_move(240,y);
     pointer_up();
